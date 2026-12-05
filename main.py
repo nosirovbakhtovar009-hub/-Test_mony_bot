@@ -14,6 +14,7 @@ Signal Bot — Telegram-бот технического анализа для By
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -861,15 +862,51 @@ def fail(message):
     sys.exit(1)
 
 
+def ask_token(reason):
+    """Спрашивает токен прямо в окне Termux/консоли и сохраняет его в .env — ничего не нужно набирать вручную."""
+    global BOT_TOKEN, API
+    print("\n" + reason)
+    while True:
+        try:
+            token = input("\nВставьте токен бота от @BotFather и нажмите Enter:\n> ")
+        except EOFError:
+            fail("❌ Токен не введён.")
+        token = token.strip().strip("\"'")
+        if token.upper().startswith("BOT_TOKEN="):
+            token = token.split("=", 1)[1].strip().strip("\"'")
+        if re.fullmatch(r"\d{5,}:[\w-]{20,}", token):
+            break
+        print("Это не похоже на токен. Он выглядит так: 123456789:AAH...xyz — скопируйте его целиком.")
+    path = os.path.join(BASE_DIR, ".env")
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            other = [line for line in f if not line.strip().upper().startswith("BOT_TOKEN")]
+    except FileNotFoundError:
+        other = []
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"BOT_TOKEN={token}\n")
+        f.writelines(other)
+    print("✅ Токен сохранён. В следующий раз просто запускайте: python main.py")
+    BOT_TOKEN, API = token, f"https://api.telegram.org/bot{token}/"
+
+
 def main():
+    interactive = bool(sys.stdin) and sys.stdin.isatty()
     if not BOT_TOKEN or ":" not in BOT_TOKEN:
-        fail("❌ Не найден токен бота.\n"
-             "Создайте рядом с main.py файл .env с одной строкой:\n"
-             "BOT_TOKEN=123456789:ВАШ_ТОКЕН_ОТ_BOTFATHER\n"
-             "Подробно — в README.md.")
-    me = tg("getMe")
-    if not me.get("ok"):
+        if not interactive:
+            fail("❌ Не найден токен бота.\n"
+                 "Создайте рядом с main.py файл .env с одной строкой:\n"
+                 "BOT_TOKEN=123456789:ВАШ_ТОКЕН_ОТ_BOTFATHER\n"
+                 "Подробно — в README.md.")
+        ask_token("🔑 Токен бота ещё не настроен.")
+    while True:
+        me = tg("getMe")
+        if me.get("ok"):
+            break
         if me.get("error_code") == 401:
+            if interactive:
+                ask_token("❌ Telegram не принял токен: он скопирован не полностью или отозван.")
+                continue
             fail("❌ Telegram не принял токен. Скопируйте его заново в @BotFather → /mybots → API Token.")
         fail(f"❌ Не удалось подключиться к Telegram: {me.get('description')}")
     username = me["result"]["username"]
