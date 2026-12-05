@@ -1,0 +1,7 @@
+# Токен бота — никогда не загружайте его на GitHub
+.env
+.env.txt
+env.txt
+subscribers.json
+__pycache__/
+*.pyc
