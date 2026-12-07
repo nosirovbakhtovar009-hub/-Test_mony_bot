@@ -63,6 +63,9 @@ MIN_SCORE = env_num("MIN_SCORE", 4)                     # минимальная
 EXPIRY_CANDLES = env_num("EXPIRY_CANDLES", 3)           # экспирация Pocket Option, в свечах
 PAYOUT = env_num("PAYOUT", 85, float)                   # выплата Pocket Option, % (для расчёта безубытка)
 TZ_OFFSET = env_num("TZ_OFFSET", 5)                     # ваш часовой пояс (UTC+5 — Душанбе)
+ADX_MIN = env_num("ADX_MIN", 18, float)                 # фильтр флэта: при ADX ниже этого значения сигнал отменяется (0 — выключить)
+HTF_FILTER = env_num("HTF_FILTER", 1)                   # 1 — не торговать против тренда старшего таймфрейма, 0 — выключить
+TRADE_HORIZON = env_num("TRADE_HORIZON", 24)            # сколько свечей ждать тейк или стоп в проверке на истории (Bybit)
 
 CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "TONUSDT", "LTCUSDT"]
 FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD"]
@@ -78,6 +81,7 @@ TF_ALIASES = {
     "15": "15", "15m": "15", "15м": "15", "30": "30", "30m": "30", "30м": "30",
     "60": "60", "60m": "60", "60м": "60", "1h": "60", "1ч": "60", "h": "60", "ч": "60",
 }
+HTF_MAP = {"1": "15", "5": "60", "15": "60", "30": "60"}  # старший таймфрейм для подтверждения тренда (у 1ч его нет)
 YAHOO_TF = {"1": ("1m", "5d"), "5": ("5m", "1mo"), "15": ("15m", "1mo"), "30": ("30m", "1mo"), "60": ("60m", "3mo")}
 MAX_CANDLES = 1000
 CACHE_SEC = 20
@@ -270,6 +274,41 @@ def stochastic(h, l, c, n=14, d=3):
     return k, sma(k, d)
 
 
+def adx(h, l, c, n=14):
+    """ADX по Уайлдеру: сила тренда от 0 до 100 (ниже ~20 — рынок во флэте, выше ~25 — тренд)."""
+    size = len(c)
+    out = [None] * size
+    if size < 2 * n + 1:
+        return out
+    tr, pdm, mdm = [0.0] * size, [0.0] * size, [0.0] * size
+    for i in range(1, size):
+        up, down = h[i] - h[i - 1], l[i - 1] - l[i]
+        pdm[i] = up if up > down and up > 0 else 0.0
+        mdm[i] = down if down > up and down > 0 else 0.0
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+    s_tr, s_p, s_m = sum(tr[1:n + 1]), sum(pdm[1:n + 1]), sum(mdm[1:n + 1])
+    dx = [None] * size
+
+    def dx_value():
+        if s_tr == 0:
+            return 0.0
+        pdi, mdi = 100 * s_p / s_tr, 100 * s_m / s_tr
+        return 0.0 if pdi + mdi == 0 else 100 * abs(pdi - mdi) / (pdi + mdi)
+
+    dx[n] = dx_value()
+    for i in range(n + 1, size):
+        s_tr = s_tr - s_tr / n + tr[i]
+        s_p = s_p - s_p / n + pdm[i]
+        s_m = s_m - s_m / n + mdm[i]
+        dx[i] = dx_value()
+    prev = sum(dx[n:2 * n]) / n
+    out[2 * n - 1] = prev
+    for i in range(2 * n, size):
+        prev = (prev * (n - 1) + dx[i]) / n
+        out[i] = prev
+    return out
+
+
 def compute(cd):
     c, h, l = cd["c"], cd["h"], cd["l"]
     e12, e26 = ema(c, 12), ema(c, 26)
@@ -281,6 +320,7 @@ def compute(cd):
     return {
         "c": c, "ema9": ema(c, 9), "ema21": ema(c, 21), "ema50": ema(c, 50),
         "hist": hist, "rsi": rsi(c), "k": k, "d": d, "bb_up": bb_up, "bb_lo": bb_lo, "atr": atr(h, l, c),
+        "adx": adx(h, l, c),
     }
 
 
@@ -349,7 +389,7 @@ def evaluate(ind, i):
         v, text = 0, "цена внутри канала"
     votes.append(("Боллинджер", v, text))
 
-    return {"score": sum(x[1] for x in votes), "votes": votes, "atr": ind["atr"][i]}
+    return {"score": sum(x[1] for x in votes), "votes": votes, "atr": ind["atr"][i], "adx": ind["adx"][i]}
 
 
 def direction(score):
@@ -360,6 +400,58 @@ def direction(score):
     return "WAIT"
 
 
+def trend_dir(ind, i):
+    """Тренд на графике: +1 вверх, −1 вниз, 0 — явного тренда нет. None — данных ещё мало."""
+    if i is None or i < 0:
+        return None
+    e9, e21, e50 = ind["ema9"][i], ind["ema21"][i], ind["ema50"][i]
+    if e9 is None or e21 is None or e50 is None:
+        return None
+    c = ind["c"][i]
+    if c > e50 and e9 > e21:
+        return 1
+    if c < e50 and e9 < e21:
+        return -1
+    return 0
+
+
+def filter_signal(raw, adx_value, htf_dir, htf_tf):
+    """Отменяет сомнительные сигналы: во флэте и против тренда старшего таймфрейма.
+    Возвращает (направление, список причин отмены)."""
+    if raw == "WAIT":
+        return raw, []
+    reasons = []
+    if ADX_MIN > 0 and adx_value is not None and adx_value < ADX_MIN:
+        reasons.append(f"рынок во флэте (ADX {adx_value:.0f}, нужно от {ADX_MIN:g})")
+    if htf_dir is not None and ((raw == "BUY" and htf_dir < 0) or (raw == "SELL" and htf_dir > 0)):
+        reasons.append(f"это против тренда на {TF_LABEL[htf_tf]} ({'вниз' if htf_dir < 0 else 'вверх'})")
+    return ("WAIT" if reasons else raw), reasons
+
+
+def load_htf(symbol, source, tf):
+    """Свечи и индикаторы старшего таймфрейма. None — фильтр выключен или данных нет (тогда он пропускается)."""
+    htf_tf = HTF_MAP.get(tf)
+    if not HTF_FILTER or not htf_tf:
+        return None
+    try:
+        cd = get_candles(symbol, source, htf_tf)
+    except DataError:
+        return None
+    return {"tf": htf_tf, "cd": cd, "ind": compute(cd)}
+
+
+def htf_index(cd, tf, htf):
+    """Для каждой свечи — индекс последней ЗАКРЫТОЙ свечи старшего таймфрейма на момент её закрытия.
+    Так в проверке на истории нет «заглядывания в будущее»."""
+    ht, step_h, step = htf["cd"]["t"], int(htf["tf"]) * 60, int(tf) * 60
+    out, j = [], -1
+    for t in cd["t"]:
+        while j + 1 < len(ht) and ht[j + 1] + step_h <= t + step:
+            j += 1
+        out.append(j if j >= 0 else None)
+    return out
+
+
 def analyze(symbol, source, tf):
     cd = get_candles(symbol, source, tf)
     ind = compute(cd)
@@ -368,21 +460,57 @@ def analyze(symbol, source, tf):
         raise DataError("Недостаточно данных для расчёта индикаторов.")
     closed_at = cd["t"][-1] + int(tf) * 60
     stale = source == "yahoo" and time.time() - closed_at > max(3 * int(tf) * 60, 15 * 60)
+    htf = load_htf(symbol, source, tf)
+    htf_dir = htf_tf = None
+    if htf:
+        htf_dir = trend_dir(htf["ind"], htf_index(cd, tf, htf)[-1])
+        htf_tf = htf["tf"] if htf_dir is not None else None
+    raw = direction(ev["score"])
+    final, reasons = filter_signal(raw, ev["adx"], htf_dir, htf_tf)
     return {"symbol": symbol, "source": source, "tf": tf, "cd": cd, "ind": ind, "ev": ev,
-            "dir": direction(ev["score"]), "closed_at": closed_at, "stale": stale}
+            "dir": final, "raw_dir": raw, "filters": reasons, "htf": htf, "htf_dir": htf_dir, "htf_tf": htf_tf,
+            "closed_at": closed_at, "stale": stale}
 
 
-def backtest(res, expiry=EXPIRY_CANDLES):
-    """Прогоняет те же правила по истории: куда ушла цена через `expiry` свечей после сигнала."""
-    ind, c = res["ind"], res["cd"]["c"]
-    wins = losses = ties = 0
-    for i in range(1, len(c) - expiry):
+def signals_on_history(res, filtered, step):
+    """Идёт по истории и отдаёт (индекс свечи, направление, оценка) для каждого сигнала.
+    После сигнала `step` свечей новых сделок нет: сделки не пересекаются и не завышают выборку."""
+    ind = res["ind"]
+    size = len(res["cd"]["c"])
+    htf = res["htf"] if filtered else None
+    hmap = htf_index(res["cd"], res["tf"], htf) if htf else None
+    i = 1
+    while i < size - 1:
         ev = evaluate(ind, i)
-        if ev is None:
-            continue
-        d = direction(ev["score"])
+        d = direction(ev["score"]) if ev else "WAIT"
+        if d != "WAIT" and filtered:
+            hd = trend_dir(htf["ind"], hmap[i]) if htf else None
+            d, _ = filter_signal(d, ev["adx"], hd, htf["tf"] if htf else None)
         if d == "WAIT":
+            i += 1
             continue
+        yield i, d, ev
+        i += step
+
+
+def wilson(wins, n, z=1.96):
+    """95%-интервал для доли побед: показывает, насколько результат может быть случайным."""
+    if n == 0:
+        return 0.0, 1.0
+    p = wins / n
+    d = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / d
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
+    return max(0.0, centre - half), min(1.0, centre + half)
+
+
+def backtest(res, filtered=True, expiry=EXPIRY_CANDLES):
+    """Те же правила на истории: куда ушла цена через `expiry` свечей после сигнала. → (плюс, минус, ничья)"""
+    c = res["cd"]["c"]
+    wins = losses = ties = 0
+    for i, d, _ in signals_on_history(res, filtered, expiry):
+        if i + expiry >= len(c):
+            break
         diff = c[i + expiry] - c[i]
         if diff == 0:
             ties += 1
@@ -391,6 +519,42 @@ def backtest(res, expiry=EXPIRY_CANDLES):
         else:
             losses += 1
     return wins, losses, ties
+
+
+def sltp_backtest(res, filtered=True, horizon=TRADE_HORIZON):
+    """Только Bybit: чем кончались сделки со стопом 1.5 ATR и тейками 1.5 и 3 ATR за `horizon` свечей.
+    Если стоп и тейк задеты в одной свече, считаем худшее — стоп. Комиссии и проскальзывание не учтены.
+    → (сделок, тейк 1 раньше стопа, тейк 2 раньше стопа, стоп раньше тейка 1, ни то ни другое)"""
+    cd = res["cd"]
+    h, l, c = cd["h"], cd["l"], cd["c"]
+    n = tp1 = tp2 = stops = none = 0
+    for i, d, ev in signals_on_history(res, filtered, horizon):
+        if i + horizon > len(c) - 1:  # у свежих сигналов окно ожидания ещё не закончилось — не считаем
+            break
+        a, sgn = ev["atr"], 1 if d == "BUY" else -1
+        entry = c[i]
+        stop, t1, t2 = entry - sgn * 1.5 * a, entry + sgn * 1.5 * a, entry + sgn * 3 * a
+        reached1 = reached2 = stopped = False
+        for j in range(i + 1, min(len(c) - 1, i + horizon) + 1):
+            hit_stop = l[j] <= stop if sgn > 0 else h[j] >= stop
+            hit1 = h[j] >= t1 if sgn > 0 else l[j] <= t1
+            hit2 = h[j] >= t2 if sgn > 0 else l[j] <= t2
+            if hit_stop:
+                stopped = not reached1
+                break
+            reached1 = reached1 or hit1
+            if hit2:
+                reached2 = True
+                break
+        n += 1
+        if stopped:
+            stops += 1
+        elif reached1:
+            tp1 += 1
+            tp2 += reached2
+        else:
+            none += 1
+    return n, tp1, tp2, stops, none
 
 
 # ═════════════════════════ ТЕКСТЫ ═════════════════════════
@@ -453,7 +617,12 @@ def format_signal(res):
         return "\n".join(lines)
 
     price = res["cd"]["last"]
-    if d == "WAIT":
+    if d == "WAIT" and res["filters"]:
+        side = "покупку" if res["raw_dir"] == "BUY" else "продажу"
+        lines += [f"Сигнал: <b>ждать</b> — индикаторы за {side} (счёт {ev['score']:+d} из 6), "
+                  f"но {'; '.join(res['filters'])}",
+                  f"💰 Цена: {fmt_price(price)}"]
+    elif d == "WAIT":
         lines += [f"Сигнал: <b>ждать</b> — индикаторы расходятся (счёт {ev['score']:+d} из 6)",
                   f"💰 Цена: {fmt_price(price)}"]
     else:
@@ -477,37 +646,83 @@ def format_signal(res):
 
     lines += ["", "<b>Индикаторы</b>"]
     lines += [f"{VOTE_ICON[v]} {name}: {text}" for name, v, text in ev["votes"]]
+
+    ctx = []
+    if ev["adx"] is not None:
+        ctx.append(f"ADX {ev['adx']:.0f} — " + ("тренд есть" if ev["adx"] >= (ADX_MIN or 20) else "флэт"))
+    if res["htf_dir"] is not None:
+        ctx.append(f"{TF_LABEL[res['htf_tf']]}: " + {1: "тренд вверх", -1: "тренд вниз", 0: "явного тренда нет"}[res["htf_dir"]])
+    if ctx:
+        lines += ["", "📊 " + " · ".join(ctx)]
+    if d != "WAIT":
+        w, lo_, _ = backtest(res)
+        if w + lo_ >= 5:
+            lo, hi = wilson(w, w + lo_)
+            lines.append(f"🧪 На истории по тем же правилам: {w / (w + lo_) * 100:.0f}% побед "
+                         f"({w + lo_} сделок, 95%-интервал {lo * 100:.0f}–{hi * 100:.0f}%)")
     lines += ["", f"🕒 Свеча закрыта: {fmt_time(res['closed_at'])}",
               "<i>Это не финансовый совет. Сначала проверяйте на демо-счёте.</i>"]
     return "\n".join(lines)
 
 
+def backtest_block(title, wins, losses, ties):
+    n = wins + losses
+    if n == 0:
+        return [f"<b>{title}</b>", "Сигналов не было."]
+    lo, hi = wilson(wins, n)
+    profit = wins * PAYOUT / 100 - losses
+    return [
+        f"<b>{title}</b>",
+        f"Сделок: {n + ties}   ✅ {wins}   ❌ {losses}   ➖ {ties}",
+        f"Процент побед: <b>{wins / n * 100:.1f}%</b> (95%-интервал {lo * 100:.0f}–{hi * 100:.0f}%)",
+        f"Итог при ставке 1$ на каждый сигнал: <b>{profit:+.2f}$</b>",
+    ]
+
+
 def format_backtest(res):
     sym, tf, c = res["symbol"], res["tf"], res["cd"]["c"]
-    wins, losses, ties = backtest(res)
     hours = len(c) * int(tf) / 60
     period = f"{hours:.0f} ч" if hours < 48 else f"{hours / 24:.0f} дн"
+    base = backtest(res, filtered=False)
+    use_filters = ADX_MIN > 0 or res["htf"] is not None
     lines = [
         f"📈 <b>Проверка на истории · {sym} · {TF_LABEL[tf]}</b>",
         f"Период: последние {period} ({len(c)} свечей)",
         f"Правило: сигнал при силе ≥ {MIN_SCORE}/6, итог через {EXPIRY_CANDLES} свечи "
-        f"({int(tf) * EXPIRY_CANDLES} мин)", "",
+        f"({int(tf) * EXPIRY_CANDLES} мин). Сделки не пересекаются.", "",
     ]
-    if wins + losses == 0:
-        lines.append("За этот период сильных сигналов не было.")
+    lines += backtest_block("Базовые правила", *base)
+    final = base
+    if use_filters:
+        final = backtest(res, filtered=True)
+        names = (["не во флэте"] if ADX_MIN > 0 else []) + ([f"по тренду {TF_LABEL[res['htf']['tf']]}"] if res["htf"] else [])
+        lines += [""] + backtest_block("С фильтрами (" + ", ".join(names) + ")", *final)
+    if HTF_FILTER and tf in HTF_MAP and res["htf"] is None:
+        lines += ["", f"ℹ️ Данные старшего таймфрейма ({TF_LABEL[HTF_MAP[tf]]}) получить не удалось — этот фильтр пропущен."]
+
+    wins, losses, _ = final
+    n = wins + losses
+    breakeven = 1 / (1 + PAYOUT / 100)
+    lines.append("")
+    if n < 20:
+        lines.append(f"⚖️ Сделок слишком мало ({n}) — вывод делать рано. Попробуйте другой таймфрейм.")
     else:
-        rate = wins / (wins + losses) * 100
-        breakeven = 100 / (1 + PAYOUT / 100)
-        profit = wins * PAYOUT / 100 - losses
-        lines += [
-            f"Сделок: {wins + losses + ties}",
-            f"✅ Плюс: {wins}   ❌ Минус: {losses}   ➖ Ничья: {ties}",
-            f"Процент побед: <b>{rate:.1f}%</b>",
-            f"Нужно для безубытка при выплате {PAYOUT:.0f}%: {breakeven:.1f}%",
-            f"Итог при ставке 1$ на каждый сигнал: <b>{profit:+.2f}$</b>", "",
-            "👍 На этом отрезке правила были в плюсе." if profit > 0 else
-            "👎 На этом отрезке правила были в минусе — на этой паре и таймфрейме лучше не торговать.",
-        ]
+        lo, hi = wilson(wins, n)
+        if lo > breakeven:
+            lines.append(f"✅ Результат выше безубытка ({breakeven * 100:.1f}%) и это вряд ли случайность — но только на истории.")
+        elif hi < breakeven:
+            lines.append(f"👎 Результат ниже безубытка ({breakeven * 100:.1f}%): на этой паре и таймфрейме лучше не торговать.")
+        else:
+            lines.append(f"⚖️ Интервал включает безубыток ({breakeven * 100:.1f}%): неотличимо от случайности. "
+                         "Нужно больше данных.")
+
+    if res["source"] == "bybit":
+        cnt, tp1, tp2, stops, none = sltp_backtest(res, use_filters)
+        if cnt:
+            lines += ["", f"<b>Стоп и тейки по сигналам ({cnt} сделок, ждём до {TRADE_HORIZON} свечей)</b>",
+                      f"🎯 Тейк 1 раньше стопа: {tp1 / cnt * 100:.0f}%   🎯 Тейк 2: {tp2 / cnt * 100:.0f}%",
+                      f"🛑 Стоп раньше тейка 1: {stops / cnt * 100:.0f}%   ⏳ Ни то ни другое: {none / cnt * 100:.0f}%",
+                      "Тейк 1 равен стопу по размеру, значит безубыток около 50% (без комиссий)."]
     lines += ["", "<i>Прошлые результаты не гарантируют будущих.</i>"]
     return "\n".join(lines)
 
@@ -524,7 +739,7 @@ def format_scan(results, tf):
         elif d == "SELL":
             lines.append(f"🔴 <b>{r['symbol']}</b> — продажа / вниз, сила {abs(s)}/6")
         else:
-            lines.append(f"⚪ {r['symbol']} — ждать ({s:+d})")
+            lines.append(f"⚪ {r['symbol']} — ждать ({s:+d})" + (" · отфильтровано" if r["filters"] else ""))
     if not ok:
         lines.append("Нет данных для анализа.")
     if closed:
@@ -544,7 +759,8 @@ HELP_TEXT = (
     "👋 <b>Сигнальный бот · Bybit + Pocket Option</b>\n\n"
     "Анализирую графики по 6 индикаторам (тренд EMA50, EMA 9/21, MACD, RSI, стохастик, Боллинджер). "
     "Каждый голосует «вверх» или «вниз», сумма голосов — сила сигнала. "
-    f"Сигнал даётся, когда сила ≥ {MIN_SCORE} из 6.\n\n"
+    f"Сигнал даётся, когда сила ≥ {MIN_SCORE} из 6. "
+    "Дополнительно бот отменяет сигнал, если рынок во флэте (низкий ADX) или сделка идёт против тренда старшего таймфрейма.\n\n"
     "<b>Как пользоваться</b>\n"
     "• Кнопки ниже или просто напишите пару: <code>BTCUSDT</code>, <code>EURUSD 1</code>, <code>eth 15</code>\n"
     "• /scan — найти самые сильные сигналы сейчас\n"
