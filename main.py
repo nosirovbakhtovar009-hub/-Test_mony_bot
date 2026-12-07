@@ -105,6 +105,21 @@ _cache = {}
 _cache_lock = threading.Lock()
 
 
+def drop_unclosed(cd, tf, now=None):
+    """Убирает свечи, которые ещё не закрылись (время закрытия в будущем).
+    Страховка от источников, которые отдают «рисующуюся» свечу: по ней сигнал может поменяться."""
+    now = time.time() if now is None else now
+    step = int(tf) * 60
+    n = len(cd["t"])
+    while n > 0 and cd["t"][n - 1] + step > now:
+        n -= 1
+    if n == len(cd["t"]):
+        return cd
+    out = {k: cd[k][:n] for k in ("t", "o", "h", "l", "c")}
+    out["last"] = cd["last"]
+    return out
+
+
 def get_candles(symbol, source, tf):
     """Свечи с кэшем на 20 секунд, чтобы не дёргать биржу при каждом нажатии."""
     key = (symbol, tf)
@@ -113,6 +128,9 @@ def get_candles(symbol, source, tf):
         if hit and time.time() - hit[0] < CACHE_SEC:
             return hit[1]
     data = fetch_bybit(symbol, tf) if source == "bybit" else fetch_yahoo(symbol, tf)
+    data = drop_unclosed(data, tf)
+    if len(data["c"]) < 80:
+        raise DataError("Слишком мало закрытых свечей для анализа.")
     with _cache_lock:
         _cache[key] = (time.time(), data)
     return data
