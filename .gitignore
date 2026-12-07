@@ -5,3 +5,5 @@ env.txt
 subscribers.json
 __pycache__/
 *.pyc
+trade_state.json
+trade_state.json.tmp

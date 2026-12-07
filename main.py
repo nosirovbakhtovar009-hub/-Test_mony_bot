@@ -24,6 +24,8 @@ from html import escape
 
 import requests
 
+import trader
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -63,6 +65,22 @@ MIN_SCORE = env_num("MIN_SCORE", 4)                     # минимальная
 EXPIRY_CANDLES = env_num("EXPIRY_CANDLES", 3)           # экспирация Pocket Option, в свечах
 PAYOUT = env_num("PAYOUT", 85, float)                   # выплата Pocket Option, % (для расчёта безубытка)
 TZ_OFFSET = env_num("TZ_OFFSET", 5)                     # ваш часовой пояс (UTC+5 — Душанбе)
+
+# ── Автоторговля на Bybit (по умолчанию выключена и работает на testnet) ──
+BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()
+BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
+BYBIT_TESTNET = os.getenv("BYBIT_TESTNET", "1").strip() != "0"   # 1 = тестовая биржа, 0 = реальные деньги
+TRADE_OWNER_ID = env_num("TRADE_OWNER_ID", 0)           # ваш Telegram-ID: только вы можете управлять торговлей
+RISK_PCT = env_num("RISK_PCT", 1, float)                # риск на сделку, % депозита
+MAX_LOSSES = env_num("MAX_LOSSES", 3)                   # после стольких убыточных сделок торговля останавливается
+LOSS_MODE = os.getenv("LOSS_MODE", "streak").strip().lower()   # streak — подряд, total — всего
+TRADE_LEVERAGE = env_num("TRADE_LEVERAGE", 10)          # плечо (на размер риска не влияет, только на маржу)
+SL_ATR = env_num("SL_ATR", 1.5, float)                  # стоп-лосс в ATR (как в сигнале)
+TP_ATR = env_num("TP_ATR", 3.0, float)                  # тейк-профит в ATR (3 ATR = 2 к 1)
+MAX_OPEN_TRADES = env_num("MAX_OPEN_TRADES", 1)         # сколько сделок одновременно
+TAKER_FEE = env_num("TAKER_FEE", 0.00055, float)        # комиссия Bybit за рыночный ордер (0.055%)
+BYBIT_ACCOUNT_TYPE = os.getenv("BYBIT_ACCOUNT_TYPE", "UNIFIED").strip().upper()   # UNIFIED или CONTRACT
+TRADE_MAX_SIGNAL_AGE = 90                               # входим только по свежей свече, не старше стольких секунд
 
 CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "TONUSDT", "LTCUSDT"]
 FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD"]
@@ -550,6 +568,7 @@ HELP_TEXT = (
     "• /scan — найти самые сильные сигналы сейчас\n"
     "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
     "• /auto — присылать сильные сигналы автоматически\n"
+    "• /trade — автоторговля на Bybit (только для владельца бота)\n"
     "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
     "<b>Bybit</b> — вход, стоп-лосс и тейк-профиты (по ATR).\n"
     f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES} свечи). "
@@ -673,8 +692,10 @@ def toggle_sub(chat_id):
     return on
 
 
-def scan(tf):
-    pairs = [(s, "bybit") for s in CRYPTO_PAIRS] + [(s, "yahoo") for s in FOREX_PAIRS]
+def scan(tf, crypto_only=False):
+    pairs = [(s, "bybit") for s in CRYPTO_PAIRS]
+    if not crypto_only:
+        pairs += [(s, "yahoo") for s in FOREX_PAIRS]
 
     def job(pair):
         try:
@@ -718,6 +739,93 @@ def auto_loop():
             log.exception("Ошибка в авто-сигналах")
         _wake.wait(AUTO_INTERVAL_MIN * 60)
         _wake.clear()
+
+
+# ═════════════════════════ АВТОТОРГОВЛЯ ═════════════════════════
+
+TRADER = None
+
+
+def init_trader():
+    """Создаёт трейдера, если заданы ключи Bybit и ваш Telegram-ID. Иначе автоторговля остаётся выключенной."""
+    global TRADER
+    if not (BYBIT_API_KEY and BYBIT_API_SECRET):
+        return
+    if not TRADE_OWNER_ID:
+        log.warning("Ключи Bybit заданы, но нет TRADE_OWNER_ID — автоторговля выключена. "
+                    "Отправьте боту /trade, он покажет, что дописать в .env.")
+        return
+    loss_mode = LOSS_MODE if LOSS_MODE in ("streak", "total") else "streak"
+    cfg = {
+        "api_key": BYBIT_API_KEY, "api_secret": BYBIT_API_SECRET, "testnet": BYBIT_TESTNET,
+        "risk_pct": RISK_PCT, "max_losses": MAX_LOSSES, "loss_mode": loss_mode,
+        "leverage": TRADE_LEVERAGE, "sl_atr": SL_ATR, "tp_atr": TP_ATR, "fee_rate": TAKER_FEE,
+        "max_open": MAX_OPEN_TRADES, "account_type": BYBIT_ACCOUNT_TYPE,
+    }
+    TRADER = trader.Trader(cfg, notify=lambda text: send(TRADE_OWNER_ID, text),
+                           state_path=os.path.join(BASE_DIR, "trade_state.json"))
+    log.info("Автоторговля: %s, риск %s%%, стоп после %s убытков (%s)",
+             "testnet" if BYBIT_TESTNET else "РЕАЛЬНЫЙ СЧЁТ", RISK_PCT, MAX_LOSSES, loss_mode)
+
+
+def trade_entries(slot_start):
+    """Разбирает сигналы по только что закрытой свече и открывает сделки. True — свеча уже появилась на бирже."""
+    results = [r for r in scan(AUTO_TF, crypto_only=True) if "error" not in r]
+    fresh = [r for r in results if r["closed_at"] >= slot_start]
+    if not fresh:
+        return False
+    cands = sorted((r for r in fresh if r["dir"] != "WAIT"), key=lambda r: -abs(r["ev"]["score"]))
+    for r in cands:
+        status = TRADER.open_signal(r["symbol"], "Buy" if r["dir"] == "BUY" else "Sell",
+                                    r["ev"]["atr"], r["closed_at"], r["ev"]["score"])
+        if status in ("limit", "halted", "off"):
+            break
+    return True
+
+
+def trade_loop():
+    """Каждые 15 секунд сопровождает открытые сделки, а сразу после закрытия свечи ищет новый вход."""
+    tf_sec = int(AUTO_TF) * 60
+    done_slot = None
+    while True:
+        try:
+            TRADER.monitor()
+            now = time.time()
+            slot = int(now // tf_sec)
+            age = now - slot * tf_sec
+            if slot != done_slot and 5 <= age <= TRADE_MAX_SIGNAL_AGE:
+                st = TRADER.state
+                if st["enabled"] and not st["halted"]:
+                    if trade_entries(slot * tf_sec):
+                        done_slot = slot
+                else:
+                    done_slot = slot
+        except Exception:
+            log.exception("Ошибка в автоторговле")
+        time.sleep(15)
+
+
+def handle_trade_cmd(chat_id, cmd):
+    if not TRADE_OWNER_ID:
+        send(chat_id, "🔒 Автоторговля не настроена. Чтобы управлять ею могли только вы, добавьте в файл .env строку\n"
+                      f"<code>TRADE_OWNER_ID={chat_id}</code>\nи перезапустите бота.")
+        return
+    if chat_id != TRADE_OWNER_ID:
+        send(chat_id, "⛔ Автоторговля доступна только владельцу бота.")
+        return
+    if TRADER is None:
+        send(chat_id, "⚠️ Не заданы ключи Bybit. Добавьте BYBIT_API_KEY и BYBIT_API_SECRET в файл .env "
+                      "и перезапустите бота. Подробности — в README.")
+        return
+    typing(chat_id)
+    if cmd == "/trade_on":
+        send(chat_id, TRADER.enable())
+    elif cmd == "/trade_off":
+        send(chat_id, TRADER.disable())
+    elif cmd == "/trade_reset":
+        send(chat_id, TRADER.reset())
+    else:
+        send(chat_id, TRADER.status() + "\n\n/trade_on · /trade_off · /trade_reset")
 
 
 # ═════════════════════════ ОБРАБОТКА КОМАНД ═════════════════════════
@@ -798,6 +906,8 @@ def handle_text(chat_id, text):
         do_scan(chat_id, tf or DEFAULT_TF)
     elif cmd == "/auto":
         do_auto(chat_id)
+    elif cmd in ("/trade", "/trade_on", "/trade_off", "/trade_reset"):
+        handle_trade_cmd(chat_id, cmd)
     elif cmd == "/signal":
         parsed = symbol_and_tf(chat_id, args, "Напишите пару и таймфрейм: <code>/signal BTCUSDT 5</code>")
         if parsed:
@@ -918,9 +1028,13 @@ def main():
         {"command": "signal", "description": "Сигнал по паре: /signal BTCUSDT 5"},
         {"command": "backtest", "description": "Проверка на истории: /backtest EURUSD 1"},
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
+        {"command": "trade", "description": "Автоторговля Bybit: статус и счётчик убытков"},
         {"command": "pairs", "description": "Список пар"},
     ])
+    init_trader()
     threading.Thread(target=auto_loop, daemon=True).start()
+    if TRADER is not None:
+        threading.Thread(target=trade_loop, daemon=True).start()
     log.info("Бот @%s запущен. Откройте его в Telegram и нажмите /start. Остановить: Ctrl+C", username)
 
     pool = ThreadPoolExecutor(max_workers=8)
