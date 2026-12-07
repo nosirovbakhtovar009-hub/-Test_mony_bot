@@ -547,8 +547,10 @@ def edge(bt):
         verdict = "bad"        # даже в лучшем случае ниже безубытка
     else:
         verdict = "unclear"    # в пределах случайности
+    # skip — только при доказанном минусе (≥30 сделок и даже верхняя граница интервала ниже безубытка).
+    # Просто «процент ниже безубытка» на малой выборке — это шум, по нему сигналы не отсекаем.
     return {"n": n, "wins": wins, "rate": rate, "lo": lo, "hi": hi, "be": be, "verdict": verdict,
-            "skip": n >= 10 and rate < be}
+            "skip": verdict == "bad"}
 
 
 # ═════════════════════════ ТЕКСТЫ ═════════════════════════
@@ -696,10 +698,10 @@ def format_backtest(res):
         lines.append(f"С учётом малого числа сделок реальная точность лежит где-то между {e['lo']:.0f}% и {e['hi']:.0f}%.")
     lines += ["", f"Вывод: {EDGE_TEXT[e['verdict']]}."]
     if e["verdict"] == "bad":
-        lines.append("👎 На этой паре и таймфрейме правила не оправдываются — лучше не торговать.")
-    elif e["skip"]:
-        lines.append("⚠️ На этом отрезке результат ниже безубытка. Сделок мало, поэтому это ещё не окончательный вывод."
+        lines.append("👎 На этой паре и таймфрейме правила не оправдываются — лучше не торговать."
                      + (" Авто-сигналы по этой паре бот не присылает." if AUTO_REQUIRE_EDGE else ""))
+    elif e["n"] >= 10 and e["rate"] < e["be"]:
+        lines.append("⚠️ На этом отрезке результат ниже безубытка, но сделок мало — это ещё не окончательный вывод.")
     lines += ["", "<i>Прошлые результаты не гарантируют будущих. Бот видит около 1000 последних свечей, "
                   "поэтому сделок часто мало: чем их меньше, тем сильнее разброс.</i>"]
     return "\n".join(lines)
@@ -888,6 +890,48 @@ def scan(tf):
         return list(ex.map(job, pairs))
 
 
+LAST_CYCLE = {}   # итоги последней проверки рынка для авто-сигналов — показывает команда /status
+
+
+def auto_cycle(sent_state, subs):
+    """Одна проверка рынка для авто-сигналов. Возвращает статистику: почему сигналов нет или сколько отправлено."""
+    allres = scan(AUTO_TF)
+    errors = [r for r in allres if "error" in r]
+    good = [r for r in allres if "error" not in r]
+    closed = [r for r in good if r["stale"]]
+    results = [r for r in good if not r["stale"]]
+    st = {"time": time.time(), "pairs": len(allres), "errors": len(errors), "closed": len(closed),
+          "raw": sum(1 for r in results if r["raw_dir"] != "WAIT"),     # сигналы до фильтров
+          "live": sum(1 for r in results if r["dir"] != "WAIT"),        # после фильтров
+          "sent": 0, "repeat": 0, "skipped_edge": 0,
+          "error_text": "; ".join(sorted({r["error"] for r in errors}))[:300]}
+    for chat in subs:
+        state = sent_state.setdefault(chat, {})
+        for r in results:
+            d, was = r["dir"], state.get(r["symbol"])
+            if d == "WAIT":
+                state[r["symbol"]] = d
+                continue
+            if d == was:
+                st["repeat"] += 1   # этот же сигнал уже отправляли, пока он не пропадёт
+                continue
+            if AUTO_REQUIRE_EDGE and r.get("edge", {}).get("skip"):
+                st["skipped_edge"] += 1   # история пары статистически в минусе; пользователю не отправляли
+                state[r["symbol"]] = "WAIT"
+                continue
+            res = send(chat, "🔔 <b>Авто-сигнал</b>\n" + format_signal(r), signal_keyboard(r["symbol"], AUTO_TF))
+            if res.get("error_code") == 403:  # пользователь заблокировал бота
+                with _subs_lock:
+                    SUBS.discard(chat)
+                    save_subs()
+                sent_state.pop(chat, None)
+                break
+            if res.get("ok"):
+                state[r["symbol"]] = d   # запоминаем только доставленный сигнал: при сбое сети повторим в след. цикле
+                st["sent"] += 1
+    return st
+
+
 def auto_loop():
     sent_state = {}  # chat_id -> {symbol: последнее направление}, чтобы не повторять один и тот же сигнал
     while True:
@@ -895,23 +939,15 @@ def auto_loop():
             with _subs_lock:
                 subs = list(SUBS)
             if subs:
-                results = [r for r in scan(AUTO_TF) if "error" not in r and not r["stale"]]
-                for chat in subs:
-                    state = sent_state.setdefault(chat, {})
-                    for r in results:
-                        d, was = r["dir"], state.get(r["symbol"])
-                        state[r["symbol"]] = d
-                        if d == "WAIT" or d == was:
-                            continue
-                        if AUTO_REQUIRE_EDGE and r.get("edge", {}).get("skip"):
-                            continue  # по этой паре правила на истории дали меньше безубытка — не шлём
-                        res = send(chat, "🔔 <b>Авто-сигнал</b>\n" + format_signal(r), signal_keyboard(r["symbol"], AUTO_TF))
-                        if res.get("error_code") == 403:  # пользователь заблокировал бота
-                            with _subs_lock:
-                                SUBS.discard(chat)
-                                save_subs()
-                            sent_state.pop(chat, None)
-                            break
+                st = auto_cycle(sent_state, subs)
+                LAST_CYCLE.clear()
+                LAST_CYCLE.update(st)
+                log.info("Авто: пар %d (ошибок %d, форекс закрыт %d) · сигналов до фильтров %d, после %d · "
+                         "отправлено %d, уже были %d, отсеяно по истории %d",
+                         st["pairs"], st["errors"], st["closed"], st["raw"], st["live"],
+                         st["sent"], st["repeat"], st["skipped_edge"])
+                if st["errors"]:
+                    log.warning("Авто: не удалось получить данные: %s", st["error_text"])
             for chat in list(sent_state):
                 if chat not in SUBS:
                     sent_state.pop(chat, None)
@@ -919,6 +955,33 @@ def auto_loop():
             log.exception("Ошибка в авто-сигналах")
         _wake.wait(AUTO_INTERVAL_MIN * 60)
         _wake.clear()
+
+
+def format_status(chat_id):
+    on = chat_id in SUBS
+    lines = [f"ℹ️ <b>Состояние бота</b>",
+             f"Авто-сигналы: {'🔔 включены' if on else '🔕 выключены — включить: /auto'}",
+             f"Фильтры: ADX ≥ {ADX_MIN:.0f}" + (" · старший таймфрейм" if MTF_FILTER else "")
+             + f" · сила ≥ {MIN_SCORE}/6 · таймфрейм {TF_LABEL[AUTO_TF]}"]
+    st = LAST_CYCLE
+    if not st:
+        lines.append("Проверок рынка ещё не было" + ("." if on else " (авто выключено)."))
+        return "\n".join(lines)
+    ago = int(time.time() - st["time"])
+    lines += [
+        "", f"<b>Последняя проверка</b> {ago // 60} мин {ago % 60} с назад:",
+        f"• пар проверено: {st['pairs'] - st['errors']} из {st['pairs']}"
+        + (f" (форекс закрыт: {st['closed']})" if st["closed"] else ""),
+        f"• сигналов по индикаторам: {st['raw']}, после фильтров: {st['live']}",
+        f"• отправлено: {st['sent']}, уже отправляли ранее: {st['repeat']}, отсеяно по истории: {st['skipped_edge']}",
+    ]
+    if st["errors"]:
+        lines.append(f"⚠️ Нет данных по {st['errors']} парам: {escape(st['error_text'])}")
+    if st["raw"] and not st["live"]:
+        lines.append("Индикаторы дают сигналы, но фильтры (боковик / старший таймфрейм) их отсекают.")
+    elif not st["raw"]:
+        lines.append("Сильных сигналов по индикаторам сейчас нет — рынок без чёткого направления.")
+    return "\n".join(lines)
 
 
 # ═════════════════════════ ОБРАБОТКА КОМАНД ═════════════════════════
@@ -954,8 +1017,8 @@ def do_auto(chat_id):
         send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nКаждые {AUTO_INTERVAL_MIN} мин проверяю "
                       f"{len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на таймфрейме {TF_LABEL[AUTO_TF]} "
                       f"и пишу, когда появляется сигнал силой ≥ {MIN_SCORE}/6, прошедший фильтры."
-                      + (" Пары, где история в минусе, пропускаю." if AUTO_REQUIRE_EDGE else "")
-                      + "\nВыключить: /auto")
+                      + (" Пары, где история статистически в минусе, пропускаю." if AUTO_REQUIRE_EDGE else "")
+                      + "\nПочему нет сигналов: /status. Выключить: /auto")
     else:
         send(chat_id, "🔕 Авто-сигналы выключены. Включить снова: /auto")
 
@@ -1001,6 +1064,8 @@ def handle_text(chat_id, text):
         do_scan(chat_id, tf or DEFAULT_TF)
     elif cmd == "/auto":
         do_auto(chat_id)
+    elif cmd == "/status":
+        send(chat_id, format_status(chat_id), main_menu())
     elif cmd == "/signal":
         parsed = symbol_and_tf(chat_id, args, "Напишите пару и таймфрейм: <code>/signal BTCUSDT 5</code>")
         if parsed:
@@ -1121,6 +1186,7 @@ def main():
         {"command": "signal", "description": "Сигнал по паре: /signal BTCUSDT 5"},
         {"command": "backtest", "description": "Проверка на истории: /backtest EURUSD 1"},
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
+        {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()
