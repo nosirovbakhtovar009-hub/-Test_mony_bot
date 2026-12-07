@@ -183,7 +183,12 @@ def fetch_yahoo(symbol, tf):
     if len(rows) < 80:
         raise DataError(f"Слишком мало данных по {symbol} для анализа.")
     last_price = (res.get("meta") or {}).get("regularMarketPrice") or rows[-1][4]
-    rows = rows[:-1][-MAX_CANDLES:]  # последняя свеча ещё не закрыта
+    # Берём только ЗАКРЫТЫЕ свечи: время открытия + длина свечи уже в прошлом. Yahoo иногда добавляет в конец
+    # лишнюю строку с текущей ценой, поэтому «отбросить одну последнюю» недостаточно.
+    size, now = int(tf) * 60, time.time()
+    rows = [row for row in rows if row[0] + size <= now][-MAX_CANDLES:]
+    if len(rows) < 80:
+        raise DataError(f"Слишком мало закрытых свечей по {symbol} для анализа.")
     return {
         "t": [int(x[0]) for x in rows],
         "o": [float(x[1]) for x in rows],
