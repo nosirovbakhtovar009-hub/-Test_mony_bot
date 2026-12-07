@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 import time
+from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html import escape
@@ -63,6 +64,10 @@ MIN_SCORE = env_num("MIN_SCORE", 4)                     # минимальная
 EXPIRY_CANDLES = env_num("EXPIRY_CANDLES", 3)           # экспирация Pocket Option, в свечах
 PAYOUT = env_num("PAYOUT", 85, float)                   # выплата Pocket Option, % (для расчёта безубытка)
 TZ_OFFSET = env_num("TZ_OFFSET", 5)                     # ваш часовой пояс (UTC+5 — Душанбе)
+ADX_MIN = env_num("ADX_MIN", 20, float)                 # ниже этого ADX рынок «боковик», сигналов нет (0 — фильтр выключен)
+MTF_FILTER = env_num("MTF_FILTER", 1)                   # 1 — сигнал должен совпадать с трендом старшего таймфрейма
+AUTO_REQUIRE_EDGE = env_num("AUTO_REQUIRE_EDGE", 1)     # 1 — не присылать авто-сигналы по парам, где история в минусе
+MIN_TRADES = 30                                         # меньше сделок на истории — вывод о точности не делаем
 
 CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "TONUSDT", "LTCUSDT"]
 FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD"]
@@ -78,6 +83,7 @@ TF_ALIASES = {
     "15": "15", "15m": "15", "15м": "15", "30": "30", "30m": "30", "30м": "30",
     "60": "60", "60m": "60", "60м": "60", "1h": "60", "1ч": "60", "h": "60", "ч": "60",
 }
+HTF_MAP = {"1": 15, "5": 60, "15": 60, "30": 120, "60": 240}   # таймфрейм → старший таймфрейм для подтверждения, минут
 YAHOO_TF = {"1": ("1m", "5d"), "5": ("5m", "1mo"), "15": ("15m", "1mo"), "30": ("30m", "1mo"), "60": ("60m", "3mo")}
 MAX_CANDLES = 1000
 CACHE_SEC = 20
@@ -270,6 +276,86 @@ def stochastic(h, l, c, n=14, d=3):
     return k, sma(k, d)
 
 
+def adx(h, l, c, n=14):
+    """ADX по Уайлдеру: сила тренда от 0 до 100 (ниже ~20 — боковик, выше ~25 — есть тренд)."""
+    m = len(c)
+    out = [None] * m
+    if m < 2 * n + 1:
+        return out
+    tr, pdm, mdm = [0.0] * m, [0.0] * m, [0.0] * m
+    for i in range(1, m):
+        up, dn = h[i] - h[i - 1], l[i - 1] - l[i]
+        pdm[i] = up if up > dn and up > 0 else 0.0
+        mdm[i] = dn if dn > up and dn > 0 else 0.0
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+
+    def dx(s_tr, s_p, s_m):
+        if s_tr == 0:
+            return 0.0
+        pdi, mdi = 100 * s_p / s_tr, 100 * s_m / s_tr
+        total = pdi + mdi
+        return 0.0 if total == 0 else 100 * abs(pdi - mdi) / total
+
+    s_tr, s_p, s_m = sum(tr[1:n + 1]), sum(pdm[1:n + 1]), sum(mdm[1:n + 1])
+    dxs = [None] * m
+    dxs[n] = dx(s_tr, s_p, s_m)
+    for i in range(n + 1, m):
+        s_tr += tr[i] - s_tr / n
+        s_p += pdm[i] - s_p / n
+        s_m += mdm[i] - s_m / n
+        dxs[i] = dx(s_tr, s_p, s_m)
+    prev = sum(dxs[n:2 * n]) / n
+    out[2 * n - 1] = prev
+    for i in range(2 * n, m):
+        prev = (prev * (n - 1) + dxs[i]) / n
+        out[i] = prev
+    return out
+
+
+def resample(cd, htf_min):
+    """Склеивает свечи в более крупные. Возвращает номера корзин и свечи [open, high, low, close].
+    Первая корзина отбрасывается: данные начинаются где-то посередине, и она неполная."""
+    size = htf_min * 60
+    buckets, order = {}, []
+    for t, o, hi, lo, cl in zip(cd["t"], cd["o"], cd["h"], cd["l"], cd["c"]):
+        b = t // size
+        if b not in buckets:
+            buckets[b] = [o, hi, lo, cl]
+            order.append(b)
+        else:
+            x = buckets[b]
+            x[1], x[2], x[3] = max(x[1], hi), min(x[2], lo), cl
+    order = order[1:]
+    return order, [buckets[b] for b in order]
+
+
+def htf_trend(cd, tf):
+    """Для каждой свечи — тренд старшего таймфрейма: +1 вверх, −1 вниз, 0 нет тренда, None мало данных.
+    Берутся только уже ЗАКРЫТЫЕ старшие свечи, поэтому «заглядывания в будущее» нет."""
+    htf = HTF_MAP[tf]
+    keys, rows = resample(cd, htf)
+    out = [None] * len(cd["t"])
+    if not rows:
+        return out
+    c = [r[3] for r in rows]
+    e9, e21 = ema(c, 9), ema(c, 21)
+    trend = []
+    for j in range(len(rows)):
+        if e21[j] is None:
+            trend.append(None)
+        elif e9[j] > e21[j] and c[j] > e21[j]:
+            trend.append(1)
+        elif e9[j] < e21[j] and c[j] < e21[j]:
+            trend.append(-1)
+        else:
+            trend.append(0)
+    size, tf_sec = htf * 60, int(tf) * 60
+    for i, t in enumerate(cd["t"]):
+        j = bisect_right(keys, (t + tf_sec) // size - 1) - 1   # последняя закрытая к моменту закрытия свечи i
+        out[i] = trend[j] if j >= 0 else None
+    return out
+
+
 def compute(cd):
     c, h, l = cd["c"], cd["h"], cd["l"]
     e12, e26 = ema(c, 12), ema(c, 26)
@@ -281,6 +367,7 @@ def compute(cd):
     return {
         "c": c, "ema9": ema(c, 9), "ema21": ema(c, 21), "ema50": ema(c, 50),
         "hist": hist, "rsi": rsi(c), "k": k, "d": d, "bb_up": bb_up, "bb_lo": bb_lo, "atr": atr(h, l, c),
+        "adx": adx(h, l, c),
     }
 
 
@@ -360,28 +447,64 @@ def direction(score):
     return "WAIT"
 
 
+def check_filters(ind, i, d, tf):
+    """Фильтры точности. Возвращает (пропустить?, причина отказа).
+    1) ADX: в боковике индикаторы тренда дают много ложных сигналов.
+    2) Старший таймфрейм: не торгуем против его тренда."""
+    if d == "WAIT":
+        return True, ""
+    if ADX_MIN > 0:
+        a = ind["adx"][i]
+        if a is None:
+            return False, "мало данных для ADX"
+        if a < ADX_MIN:
+            return False, f"боковик (ADX {a:.0f} < {ADX_MIN:.0f})"
+    if MTF_FILTER:
+        t = ind["htf"][i]
+        name = TF_LABEL.get(str(HTF_MAP[tf]), f"{HTF_MAP[tf] // 60}ч")
+        if t is None:
+            return False, "мало данных старшего таймфрейма"
+        if t != (1 if d == "BUY" else -1):
+            if t == 0:
+                return False, f"старший таймфрейм ({name}) без чёткого тренда"
+            return False, f"старший таймфрейм ({name}) идёт {'вверх' if t > 0 else 'вниз'} — против сигнала"
+    return True, ""
+
+
 def analyze(symbol, source, tf):
     cd = get_candles(symbol, source, tf)
     ind = compute(cd)
-    ev = evaluate(ind, len(cd["c"]) - 1)
+    ind["htf"] = htf_trend(cd, tf)
+    last = len(cd["c"]) - 1
+    ev = evaluate(ind, last)
     if ev is None:
         raise DataError("Недостаточно данных для расчёта индикаторов.")
+    raw = direction(ev["score"])
+    ok, why = check_filters(ind, last, raw, tf)
     closed_at = cd["t"][-1] + int(tf) * 60
     stale = source == "yahoo" and time.time() - closed_at > max(3 * int(tf) * 60, 15 * 60)
-    return {"symbol": symbol, "source": source, "tf": tf, "cd": cd, "ind": ind, "ev": ev,
-            "dir": direction(ev["score"]), "closed_at": closed_at, "stale": stale}
+    res = {"symbol": symbol, "source": source, "tf": tf, "cd": cd, "ind": ind, "ev": ev,
+           "raw_dir": raw, "dir": raw if ok else "WAIT", "blocked": "" if ok else why,
+           "closed_at": closed_at, "stale": stale}
+    if res["dir"] != "WAIT":
+        res["edge"] = edge(backtest(res))
+    return res
 
 
-def backtest(res, expiry=EXPIRY_CANDLES):
-    """Прогоняет те же правила по истории: куда ушла цена через `expiry` свечей после сигнала."""
-    ind, c = res["ind"], res["cd"]["c"]
+def backtest(res, expiry=EXPIRY_CANDLES, filtered=True):
+    """Прогоняет те же правила по истории: куда ушла цена через `expiry` свечей после сигнала.
+    Сделки не накладываются друг на друга: пока идёт сделка, новые сигналы не берутся.
+    Иначе одна и та же ситуация считалась бы несколько раз подряд и точность выглядела бы выше, чем есть."""
+    ind, c, tf = res["ind"], res["cd"]["c"], res["tf"]
     wins = losses = ties = 0
-    for i in range(1, len(c) - expiry):
+    i, end = 1, len(c) - expiry
+    while i < end:
         ev = evaluate(ind, i)
-        if ev is None:
-            continue
-        d = direction(ev["score"])
+        d = direction(ev["score"]) if ev else "WAIT"
+        if d != "WAIT" and filtered and not check_filters(ind, i, d, tf)[0]:
+            d = "WAIT"
         if d == "WAIT":
+            i += 1
             continue
         diff = c[i + expiry] - c[i]
         if diff == 0:
@@ -390,7 +513,37 @@ def backtest(res, expiry=EXPIRY_CANDLES):
             wins += 1
         else:
             losses += 1
+        i += expiry
     return wins, losses, ties
+
+
+def wilson(wins, n, z=1.96):
+    """95%-й доверительный интервал для доли побед (нижняя и верхняя граница, в %)."""
+    if n == 0:
+        return 0.0, 100.0
+    p, k = wins / n, 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / k
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / k
+    return max(0.0, centre - half) * 100, min(1.0, centre + half) * 100
+
+
+def edge(bt):
+    """Оценка истории: хватает ли побед, чтобы быть выше безубытка, и можно ли в этом быть уверенным."""
+    wins, losses, _ = bt
+    n = wins + losses
+    be = 100 / (1 + PAYOUT / 100)
+    rate = wins / n * 100 if n else 0.0
+    lo, hi = wilson(wins, n)
+    if n < MIN_TRADES:
+        verdict = "few"        # мало сделок — вывод был бы случайным
+    elif lo > be:
+        verdict = "good"       # даже в худшем случае выше безубытка
+    elif hi < be:
+        verdict = "bad"        # даже в лучшем случае ниже безубытка
+    else:
+        verdict = "unclear"    # в пределах случайности
+    return {"n": n, "wins": wins, "rate": rate, "lo": lo, "hi": hi, "be": be, "verdict": verdict,
+            "skip": n >= 10 and rate < be}
 
 
 # ═════════════════════════ ТЕКСТЫ ═════════════════════════
@@ -437,6 +590,24 @@ OTC_TEXT = ("OTC-пары Pocket Option бот не анализирует: их
             "публичного источника цен для них нет. Форекс-пары работают по будням, крипто — всегда.")
 
 
+EDGE_TEXT = {
+    "good": "✅ статистически выше безубытка",
+    "unclear": "➖ выше/ниже безубытка не доказано — в пределах случайности",
+    "bad": "❌ статистически ниже безубытка",
+    "few": "⚠️ мало сделок, вывод о точности делать рано",
+}
+
+
+def edge_line(e):
+    """Одна строка про то, как эти же правила сработали на истории именно этой пары."""
+    if e["n"] == 0:
+        return "📊 История: по этой паре сделок по правилам не было — проверить точность нельзя."
+    if e["n"] < 10:
+        return f"📊 История этой пары: сделок по правилам всего {e['n']} — для оценки точности это слишком мало."
+    return (f"📊 История этой пары: {e['rate']:.0f}% побед на {e['n']} сделках "
+            f"(доверит. интервал {e['lo']:.0f}–{e['hi']:.0f}%, безубыток {e['be']:.0f}%) — {EDGE_TEXT[e['verdict']]}")
+
+
 def format_signal(res):
     sym, tf, ev, d = res["symbol"], res["tf"], res["ev"], res["dir"]
     src = "Bybit" if res["source"] == "bybit" else "Форекс"
@@ -453,7 +624,12 @@ def format_signal(res):
         return "\n".join(lines)
 
     price = res["cd"]["last"]
-    if d == "WAIT":
+    if d == "WAIT" and res.get("blocked"):
+        side = "покупку" if res["raw_dir"] == "BUY" else "продажу"
+        lines += [f"Сигнал: <b>ждать</b> — индикаторы дают {side} ({ev['score']:+d} из 6), но сработал фильтр",
+                  f"🚫 {escape(res['blocked'])}",
+                  f"💰 Цена: {fmt_price(price)}"]
+    elif d == "WAIT":
         lines += [f"Сигнал: <b>ждать</b> — индикаторы расходятся (счёт {ev['score']:+d} из 6)",
                   f"💰 Цена: {fmt_price(price)}"]
     else:
@@ -474,6 +650,8 @@ def format_signal(res):
         po_name = f"{sym[:-4]}/USD" if res["source"] == "bybit" else f"{sym[:3]}/{sym[3:]}"
         lines += ["", f"📱 Pocket Option ({po_name}): <b>{'ВВЕРХ ⬆️' if buy else 'ВНИЗ ⬇️'}</b>, "
                       f"экспирация {int(tf) * EXPIRY_CANDLES} мин"]
+        if res.get("edge"):
+            lines += ["", edge_line(res["edge"])]
 
     lines += ["", "<b>Индикаторы</b>"]
     lines += [f"{VOTE_ICON[v]} {name}: {text}" for name, v, text in ev["votes"]]
@@ -482,38 +660,49 @@ def format_signal(res):
     return "\n".join(lines)
 
 
+def backtest_block(title, bt):
+    wins, losses, ties = bt
+    if wins + losses == 0:
+        return [f"<b>{title}</b>", "Сделок не было."]
+    rate = wins / (wins + losses) * 100
+    profit = wins * PAYOUT / 100 - losses
+    return [f"<b>{title}</b>",
+            f"Сделок: {wins + losses + ties} (✅ {wins} · ❌ {losses} · ➖ {ties})",
+            f"Побед: <b>{rate:.1f}%</b> · итог при ставке 1$: <b>{profit:+.2f}$</b>"]
+
+
 def format_backtest(res):
     sym, tf, c = res["symbol"], res["tf"], res["cd"]["c"]
-    wins, losses, ties = backtest(res)
+    raw, flt = backtest(res, filtered=False), backtest(res, filtered=True)
+    e = edge(flt)
     hours = len(c) * int(tf) / 60
     period = f"{hours:.0f} ч" if hours < 48 else f"{hours / 24:.0f} дн"
+    on = [name for name, active in (("ADX", ADX_MIN > 0), ("старший ТФ", MTF_FILTER)) if active]
     lines = [
         f"📈 <b>Проверка на истории · {sym} · {TF_LABEL[tf]}</b>",
         f"Период: последние {period} ({len(c)} свечей)",
         f"Правило: сигнал при силе ≥ {MIN_SCORE}/6, итог через {EXPIRY_CANDLES} свечи "
-        f"({int(tf) * EXPIRY_CANDLES} мин)", "",
+        f"({int(tf) * EXPIRY_CANDLES} мин). Сделки не накладываются друг на друга.", "",
+        *backtest_block("Без фильтров", raw), "",
+        *backtest_block("С фильтрами (" + ", ".join(on) + ")" if on else "С фильтрами (выключены)", flt), "",
+        f"Для безубытка при выплате {PAYOUT:.0f}% нужно {e['be']:.1f}% побед.",
     ]
-    if wins + losses == 0:
-        lines.append("За этот период сильных сигналов не было.")
-    else:
-        rate = wins / (wins + losses) * 100
-        breakeven = 100 / (1 + PAYOUT / 100)
-        profit = wins * PAYOUT / 100 - losses
-        lines += [
-            f"Сделок: {wins + losses + ties}",
-            f"✅ Плюс: {wins}   ❌ Минус: {losses}   ➖ Ничья: {ties}",
-            f"Процент побед: <b>{rate:.1f}%</b>",
-            f"Нужно для безубытка при выплате {PAYOUT:.0f}%: {breakeven:.1f}%",
-            f"Итог при ставке 1$ на каждый сигнал: <b>{profit:+.2f}$</b>", "",
-            "👍 На этом отрезке правила были в плюсе." if profit > 0 else
-            "👎 На этом отрезке правила были в минусе — на этой паре и таймфрейме лучше не торговать.",
-        ]
-    lines += ["", "<i>Прошлые результаты не гарантируют будущих.</i>"]
+    if e["n"]:
+        lines.append(f"С учётом малого числа сделок реальная точность лежит где-то между {e['lo']:.0f}% и {e['hi']:.0f}%.")
+    lines += ["", f"Вывод: {EDGE_TEXT[e['verdict']]}."]
+    if e["verdict"] == "bad":
+        lines.append("👎 На этой паре и таймфрейме правила не оправдываются — лучше не торговать.")
+    elif e["skip"]:
+        lines.append("⚠️ На этом отрезке результат ниже безубытка. Сделок мало, поэтому это ещё не окончательный вывод."
+                     + (" Авто-сигналы по этой паре бот не присылает." if AUTO_REQUIRE_EDGE else ""))
+    lines += ["", "<i>Прошлые результаты не гарантируют будущих. Бот видит около 1000 последних свечей, "
+                  "поэтому сделок часто мало: чем их меньше, тем сильнее разброс.</i>"]
     return "\n".join(lines)
 
 
 def format_scan(results, tf):
-    ok = sorted((r for r in results if "error" not in r and not r["stale"]), key=lambda r: -abs(r["ev"]["score"]))
+    ok = sorted((r for r in results if "error" not in r and not r["stale"]),
+                key=lambda r: (r["dir"] == "WAIT", -abs(r["ev"]["score"])))   # сначала реальные сигналы
     closed = [r for r in results if "error" not in r and r["stale"]]
     errors = [r for r in results if "error" in r]
     lines = [f"🔍 <b>Скан рынка · {TF_LABEL[tf]}</b>", ""]
@@ -523,6 +712,8 @@ def format_scan(results, tf):
             lines.append(f"🟢 <b>{r['symbol']}</b> — покупка / вверх, сила {abs(s)}/6")
         elif d == "SELL":
             lines.append(f"🔴 <b>{r['symbol']}</b> — продажа / вниз, сила {abs(s)}/6")
+        elif r["blocked"]:
+            lines.append(f"🚫 {r['symbol']} — отфильтрован ({s:+d}): {escape(r['blocked'])}")
         else:
             lines.append(f"⚪ {r['symbol']} — ждать ({s:+d})")
     if not ok:
@@ -545,6 +736,9 @@ HELP_TEXT = (
     "Анализирую графики по 6 индикаторам (тренд EMA50, EMA 9/21, MACD, RSI, стохастик, Боллинджер). "
     "Каждый голосует «вверх» или «вниз», сумма голосов — сила сигнала. "
     f"Сигнал даётся, когда сила ≥ {MIN_SCORE} из 6.\n\n"
+    "<b>Фильтры точности.</b> Сигнал не выдаётся, если рынок в боковике (низкий ADX) или идёт против "
+    "тренда старшего таймфрейма. В каждом сигнале есть строка «История этой пары» — как те же правила "
+    "сработали на последних свечах.\n\n"
     "<b>Как пользоваться</b>\n"
     "• Кнопки ниже или просто напишите пару: <code>BTCUSDT</code>, <code>EURUSD 1</code>, <code>eth 15</code>\n"
     "• /scan — найти самые сильные сигналы сейчас\n"
@@ -704,6 +898,8 @@ def auto_loop():
                         state[r["symbol"]] = d
                         if d == "WAIT" or d == was:
                             continue
+                        if AUTO_REQUIRE_EDGE and r.get("edge", {}).get("skip"):
+                            continue  # по этой паре правила на истории дали меньше безубытка — не шлём
                         res = send(chat, "🔔 <b>Авто-сигнал</b>\n" + format_signal(r), signal_keyboard(r["symbol"], AUTO_TF))
                         if res.get("error_code") == 403:  # пользователь заблокировал бота
                             with _subs_lock:
@@ -752,7 +948,9 @@ def do_auto(chat_id):
     if toggle_sub(chat_id):
         send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nКаждые {AUTO_INTERVAL_MIN} мин проверяю "
                       f"{len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на таймфрейме {TF_LABEL[AUTO_TF]} "
-                      f"и пишу, когда появляется сигнал силой ≥ {MIN_SCORE}/6.\nВыключить: /auto")
+                      f"и пишу, когда появляется сигнал силой ≥ {MIN_SCORE}/6, прошедший фильтры."
+                      + (" Пары, где история в минусе, пропускаю." if AUTO_REQUIRE_EDGE else "")
+                      + "\nВыключить: /auto")
     else:
         send(chat_id, "🔕 Авто-сигналы выключены. Включить снова: /auto")
 
