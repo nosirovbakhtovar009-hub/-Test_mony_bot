@@ -21,11 +21,16 @@ import time
 from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
-from html import escape
+from html import escape, unescape
 
 import requests
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+try:
+    import chart          # рисует график сигнала (файл chart.py рядом с main.py)
+except ImportError:
+    chart = None          # без chart.py бот работает как раньше — только текстом
 
 
 # ═════════════════════════ НАСТРОЙКИ ═════════════════════════
@@ -66,6 +71,7 @@ PAYOUT = env_num("PAYOUT", 85, float)                   # выплата Pocket 
 TZ_OFFSET = env_num("TZ_OFFSET", 5)                     # ваш часовой пояс (UTC+5 — Душанбе)
 ADX_MIN = env_num("ADX_MIN", 20, float)                 # ниже этого ADX рынок «боковик», сигналов нет (0 — фильтр выключен)
 MTF_FILTER = env_num("MTF_FILTER", 1)                   # 1 — сигнал должен совпадать с трендом старшего таймфрейма
+CHART = env_num("CHART", 1)                             # 1 — присылать к сигналу картинку-график, 0 — только текст
 AUTO_REQUIRE_EDGE = env_num("AUTO_REQUIRE_EDGE", 1)     # 1 — не присылать авто-сигналы по парам, где история в минусе
 MIN_TRADES = 30                                         # меньше сделок на истории — вывод о точности не делаем
 
@@ -615,6 +621,15 @@ def edge_line(e):
             f"(доверит. интервал {e['lo']:.0f}–{e['hi']:.0f}%, безубыток {e['be']:.0f}%) — {EDGE_TEXT[e['verdict']]}")
 
 
+def trade_levels(res):
+    """Стоп-лосс и тейки по ATR. Только для крипты (Bybit) и только когда есть сигнал; для остального None."""
+    if res["source"] != "bybit" or res["dir"] == "WAIT":
+        return None
+    price, a = res["cd"]["last"], res["ev"]["atr"]
+    sgn = 1 if res["dir"] == "BUY" else -1
+    return {"sl": price - sgn * 1.5 * a, "tp1": price + sgn * 1.5 * a, "tp2": price + sgn * 3 * a}
+
+
 def format_signal(res):
     sym, tf, ev, d = res["symbol"], res["tf"], res["ev"], res["dir"]
     src = "Bybit" if res["source"] == "bybit" else "Форекс"
@@ -647,12 +662,12 @@ def format_signal(res):
             f"Сила: {'▰' * n}{'▱' * (6 - n)} {n}/6", "",
             f"💰 Цена: {fmt_price(price)}",
         ]
-        if res["source"] == "bybit":
-            a, sgn = ev["atr"], 1 if buy else -1
+        lv = trade_levels(res)
+        if lv:
             lines += [
-                f"🛑 Стоп-лосс: {fmt_price(price - sgn * 1.5 * a)}",
-                f"🎯 Тейк 1: {fmt_price(price + sgn * 1.5 * a)}",
-                f"🎯 Тейк 2: {fmt_price(price + sgn * 3 * a)}",
+                f"🛑 Стоп-лосс: {fmt_price(lv['sl'])}",
+                f"🎯 Тейк 1: {fmt_price(lv['tp1'])}",
+                f"🎯 Тейк 2: {fmt_price(lv['tp2'])}",
             ]
         po_name = f"{sym[:-4]}/USD" if res["source"] == "bybit" else f"{sym[:3]}/{sym[3:]}"
         lines += ["", f"📱 Pocket Option ({po_name}): <b>{'ВВЕРХ ⬆️' if buy else 'ВНИЗ ⬇️'}</b>, "
@@ -835,6 +850,52 @@ def typing(chat_id):
     tg("sendChatAction", chat_id=chat_id, action="typing")
 
 
+CAPTION_LIMIT = 1024   # столько символов Telegram разрешает в подписи к фото
+
+
+def tg_photo(chat_id, png, caption, keyboard=None):
+    data = {"chat_id": chat_id, "caption": caption, "parse_mode": "HTML"}
+    if keyboard:
+        data["reply_markup"] = json.dumps(keyboard)
+    try:
+        r = requests.post(API + "sendPhoto", data=data, files={"photo": ("signal.png", png, "image/png")}, timeout=45)
+        return r.json()
+    except (requests.RequestException, ValueError) as e:
+        return {"ok": False, "description": f"нет связи с Telegram ({e.__class__.__name__})"}
+
+
+def make_chart(res):
+    """PNG-график к сигналу или None (картинки выключены, форекс закрыт, не получилось нарисовать)."""
+    if not CHART or chart is None or res.get("stale"):
+        return None
+    try:
+        return chart.render(res, fmt_price, TZ_OFFSET, EXPIRY_CANDLES, trade_levels(res))
+    except Exception:
+        log.exception("Не удалось нарисовать график %s", res.get("symbol"))
+        return None
+
+
+def send_signal(chat_id, res, keyboard, prefix=""):
+    """Отправляет сигнал: график с подписью и кнопками. Если картинки нет или не ушла — обычным текстом,
+    так что сигнал не теряется. Возвращает ответ Telegram на последнюю отправку."""
+    text = prefix + format_signal(res)
+    png = make_chart(res)
+    if png is None:
+        return send(chat_id, text, keyboard)
+    plain = unescape(re.sub(r"<[^>]*>", "", text))
+    if len(plain) <= CAPTION_LIMIT:
+        out = tg_photo(chat_id, png, text, keyboard)
+    else:  # подпись не влезает: на картинке заголовок, подробности — следующим сообщением с кнопками
+        head, _, rest = text.partition("\n\n")
+        out = tg_photo(chat_id, png, head)
+        if out.get("ok"):
+            return send(chat_id, rest, keyboard)
+    if out.get("ok") or out.get("error_code") == 403:
+        return out
+    log.warning("Картинку отправить не удалось (%s), шлю текстом", out.get("description"))
+    return send(chat_id, text, keyboard)
+
+
 # ═════════════════════════ ПОДПИСКИ (авто-сигналы) ═════════════════════════
 
 _subs_lock = threading.Lock()
@@ -919,7 +980,7 @@ def auto_cycle(sent_state, subs):
                 st["skipped_edge"] += 1   # история пары статистически в минусе; пользователю не отправляли
                 state[r["symbol"]] = "WAIT"
                 continue
-            res = send(chat, "🔔 <b>Авто-сигнал</b>\n" + format_signal(r), signal_keyboard(r["symbol"], AUTO_TF))
+            res = send_signal(chat, r, signal_keyboard(r["symbol"], AUTO_TF), prefix="🔔 <b>Авто-сигнал</b>\n")
             if res.get("error_code") == 403:  # пользователь заблокировал бота
                 with _subs_lock:
                     SUBS.discard(chat)
@@ -993,7 +1054,7 @@ def do_signal(chat_id, symbol, source, tf):
     except DataError as e:
         send(chat_id, f"⚠️ {escape(str(e))}")
         return
-    send(chat_id, format_signal(res), signal_keyboard(symbol, tf))
+    send_signal(chat_id, res, signal_keyboard(symbol, tf))
 
 
 def do_backtest(chat_id, symbol, source, tf):
