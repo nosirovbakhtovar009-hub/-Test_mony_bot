@@ -630,6 +630,16 @@ def trade_levels(res):
     return {"sl": price - sgn * 1.5 * a, "tp1": price + sgn * 1.5 * a, "tp2": price + sgn * 3 * a}
 
 
+def po_text(res):
+    """Строка про Pocket Option: пара, направление, экспирация и до какого времени держать сделку."""
+    sym, tf = res["symbol"], res["tf"]
+    name = f"{sym[:-4]}/USD" if res["source"] == "bybit" else f"{sym[:3]}/{sym[3:]}"
+    minutes = int(tf) * EXPIRY_CANDLES
+    until = datetime.fromtimestamp(res["closed_at"] + minutes * 60, TZ).strftime("%H:%M")
+    return (f"📱 Pocket Option ({name}): <b>{'ВВЕРХ ⬆️' if res['dir'] == 'BUY' else 'ВНИЗ ⬇️'}</b>, "
+            f"экспирация {minutes} мин (до {until})")
+
+
 def format_signal(res):
     sym, tf, ev, d = res["symbol"], res["tf"], res["ev"], res["dir"]
     src = "Bybit" if res["source"] == "bybit" else "Форекс"
@@ -669,9 +679,7 @@ def format_signal(res):
                 f"🎯 Тейк 1: {fmt_price(lv['tp1'])}",
                 f"🎯 Тейк 2: {fmt_price(lv['tp2'])}",
             ]
-        po_name = f"{sym[:-4]}/USD" if res["source"] == "bybit" else f"{sym[:3]}/{sym[3:]}"
-        lines += ["", f"📱 Pocket Option ({po_name}): <b>{'ВВЕРХ ⬆️' if buy else 'ВНИЗ ⬇️'}</b>, "
-                      f"экспирация {int(tf) * EXPIRY_CANDLES} мин"]
+        lines += ["", po_text(res)]
         if res.get("edge"):
             lines += ["", edge_line(res["edge"])]
 
@@ -864,24 +872,43 @@ def tg_photo(chat_id, png, caption, keyboard=None):
         return {"ok": False, "description": f"нет связи с Telegram ({e.__class__.__name__})"}
 
 
-def make_chart(res):
-    """PNG-график к сигналу или None (картинки выключены, форекс закрыт, не получилось нарисовать)."""
+def make_chart(res, mode="default"):
+    """PNG-график к сигналу или None (картинки выключены, форекс закрыт, не получилось нарисовать).
+    mode="default" — с уровнями Bybit, mode="po" — для Pocket Option (стрелка, вход, время экспирации)."""
     if not CHART or chart is None or res.get("stale"):
         return None
     try:
-        return chart.render(res, fmt_price, TZ_OFFSET, EXPIRY_CANDLES, trade_levels(res))
+        return chart.render(res, fmt_price, TZ_OFFSET, EXPIRY_CANDLES, trade_levels(res), mode=mode)
     except Exception:
         log.exception("Не удалось нарисовать график %s", res.get("symbol"))
         return None
 
 
+def send_po_chart(chat_id, res):
+    """Вторая картинка к крипто-сигналу: график для Pocket Option без стопа и тейков."""
+    png = make_chart(res, "po")
+    if png is None:
+        return
+    out = tg_photo(chat_id, png, po_text(res))
+    if not out.get("ok"):
+        log.warning("Картинка для Pocket Option не ушла: %s", out.get("description"))
+
+
 def send_signal(chat_id, res, keyboard, prefix=""):
-    """Отправляет сигнал: график с подписью и кнопками. Если картинки нет или не ушла — обычным текстом,
-    так что сигнал не теряется. Возвращает ответ Telegram на последнюю отправку."""
+    """Отправляет сигнал: график с подписью и кнопками. Форекс (Pocket Option) — график в стиле Pocket Option;
+    крипта — график с уровнями Bybit, а следом вторая картинка для Pocket Option. Если картинки нет или не
+    ушла — обычным текстом, так что сигнал не теряется. Возвращает ответ Telegram на основную отправку."""
     text = prefix + format_signal(res)
-    png = make_chart(res)
+    signal = res["dir"] != "WAIT"
+    png = make_chart(res, "po" if signal and res["source"] == "yahoo" else "default")
     if png is None:
         return send(chat_id, text, keyboard)
+
+    def done(out):
+        if out.get("ok") and signal and res["source"] == "bybit":
+            send_po_chart(chat_id, res)
+        return out
+
     plain = unescape(re.sub(r"<[^>]*>", "", text))
     if len(plain) <= CAPTION_LIMIT:
         out = tg_photo(chat_id, png, text, keyboard)
@@ -889,9 +916,9 @@ def send_signal(chat_id, res, keyboard, prefix=""):
         head, _, rest = text.partition("\n\n")
         out = tg_photo(chat_id, png, head)
         if out.get("ok"):
-            return send(chat_id, rest, keyboard)
+            return done(send(chat_id, rest, keyboard))
     if out.get("ok") or out.get("error_code") == 403:
-        return out
+        return done(out)
     log.warning("Картинку отправить не удалось (%s), шлю текстом", out.get("description"))
     return send(chat_id, text, keyboard)
 

@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 W, H = 800, 520
 PAD_L, PAD_T, PAD_B, PAD_R = 12, 46, 36, 186
+PAD_T_PO, H_PO = 118, 560     # у картинки для Pocket Option сверху место под баннер ВВЕРХ/ВНИЗ
 BARS = 60          # сколько последних свечей показывать
 
 BG, GRID = (19, 23, 34), (36, 42, 56)
@@ -62,6 +63,8 @@ Z ##### ....# ...#. ..#.. .#... #.... #####
 : ..... .##.. .##.. ..... .##.. .##.. .....
 / ....# ....# ...#. ..#.. .#... #.... #....
 - ..... ..... ..... ##### ..... ..... .....
+( ..#.. .#... #.... #.... #.... .#... ..#..
+) ..#.. ...#. ....# ....# ....# ...#. ..#..
 """
 FONT = {}
 for _line in _GLYPHS.strip().splitlines():
@@ -165,13 +168,15 @@ def _blend(c, a):
     return tuple(int(BG[i] * (1 - a) + c[i] * a) for i in range(3))
 
 
-def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
+def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS, mode="default"):
     """PNG-график для результата analyze().
 
     res      — словарь из analyze(): свечи cd, индикаторы ind, направление dir, оценка ev;
     fmt_price — функция форматирования цены;
     expiry   — экспирация Pocket Option в свечах (рисуется вертикальной линией при сигнале);
-    levels   — {"sl", "tp1", "tp2"} для крипты или None.
+    levels   — {"sl", "tp1", "tp2"} для крипты или None;
+    mode     — "default": график с уровнями Bybit; "po": график для Pocket Option — баннер ВВЕРХ/ВНИЗ,
+               вход, окно сделки до экспирации и время закрытия, без стопа и тейков.
     """
     cd, ind = res["cd"], res["ind"]
     n = len(cd["c"])
@@ -180,10 +185,15 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
     opens, highs, lows, closes = (cd[k][first:] for k in ("o", "h", "l", "c"))
     price = cd["last"]
     d = res["dir"]
+    po = mode == "po" and d != "WAIT"
+    if po:
+        levels = None
+    img_h = H_PO if po else H
+    zone = timezone(timedelta(hours=tz_offset))
     extra = max(8, expiry + 2) if d != "WAIT" else 8
     slots = m + extra
 
-    x0, x1, y0, y1 = PAD_L, W - PAD_R, PAD_T, H - PAD_B
+    x0, x1, y0, y1 = PAD_L, W - PAD_R, (PAD_T_PO if po else PAD_T), img_h - PAD_B
     clip = (x0, y0, x1, y1)
     sw = (x1 - x0) / slots
 
@@ -207,7 +217,7 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
     if levels:
         tags += [("SL", levels["sl"], DOWN), ("TP1", levels["tp1"], UP), ("TP2", levels["tp2"], UP)]
 
-    cv = Canvas(W, H, BG)
+    cv = Canvas(W, img_h, BG)
 
     # Зоны прибыли и убытка (как «позиция» в торговых терминалах)
     if levels:
@@ -215,6 +225,11 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
         e = Y(price)
         cv.rect(zx, min(e, Y(levels["tp2"])), x1, max(e, Y(levels["tp2"])), _blend(UP, 0.16))
         cv.rect(zx, min(e, Y(levels["sl"])), x1, max(e, Y(levels["sl"])), _blend(DOWN, 0.16))
+
+    # Окно сделки Pocket Option: от входа до экспирации, подкрашено в цвет направления
+    if po:
+        wx0, wx1 = int(x0 + sw * m), int(x0 + sw * (m + expiry))
+        cv.rect(wx0, y0, wx1, y1, _blend(UP if d == "BUY" else DOWN, 0.13))
 
     # Сетка и подписи цен справа (те, что не мешают меткам уровней)
     tag_ys = [Y(p) for _, p, _ in tags]
@@ -229,7 +244,6 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
     tf_min = int(res["tf"])
     step = next((s for s in (5, 10, 15, 30, 60, 120, 240, 720, 1440)
                  if s % tf_min == 0 and s // tf_min * sw >= 100), 1440)
-    zone = timezone(timedelta(hours=tz_offset))
     for j in range(m):
         ts = cd["t"][first + j]
         if (ts + tz_offset * 3600) // 60 % step:
@@ -278,7 +292,7 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
             cv.text(ex - text_width("EXP", 2) - 6, y0 + 4, "EXP", DIM, 2)
 
     # Стрелка сигнала на последней свече
-    if d != "WAIT":
+    if d != "WAIT" and not po:
         xc = cx(m - 1)
         if d == "BUY":
             cv.triangle(xc, Y(lows[-1]) + 8, 9, True, UP)
@@ -298,10 +312,43 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
     if d == "WAIT":
         cv.text(x, 12, "WAIT", DIM)
     else:
-        cv.text(x, 12, f"{d} {abs(res['ev']['score'])}/6", UP if d == "BUY" else DOWN)
+        word = ("UP" if d == "BUY" else "DOWN") if po else d
+        cv.text(x, 12, f"{word} {abs(res['ev']['score'])}/6", UP if d == "BUY" else DOWN)
     legend_w = sum(text_width(name, 3) for _, name, _ in EMAS) + 18 * (len(EMAS) - 1)
     lx = W - PAD_L - legend_w
     for _, name, color in EMAS:
         lx = cv.text(lx, 12, name, color) + 18
+
+    if po:
+        up = d == "BUY"
+        col = UP if up else DOWN
+
+        # Стрелка внутри окна сделки: от цены входа в сторону сигнала
+        xm, y_start = (wx0 + wx1) // 2, Y(price)
+        room = (y_start - y0 - 24) if up else (y1 - 24 - y_start)
+        length = min(90, room)
+        if length >= 30:
+            if up:
+                cv.rect(xm - 3, y_start - length + 14, xm + 4, y_start, col)
+                cv.triangle(xm, y_start - length, 14, True, col)
+            else:
+                cv.rect(xm - 3, y_start, xm + 4, y_start + length - 14, col)
+                cv.triangle(xm, y_start + length - 14, 14, False, col)
+
+        # Баннер вверху: направление, вход и время закрытия сделки
+        cv.rect(PAD_L, 50, PAD_L + 232, 108, col)
+        ax, ay = PAD_L + 34, 64
+        if up:
+            cv.triangle(ax, ay, 16, True, BG)
+            cv.rect(ax - 5, ay + 16, ax + 6, ay + 30, BG)
+        else:
+            cv.rect(ax - 5, ay, ax + 6, ay + 14, BG)
+            cv.triangle(ax, ay + 14, 16, False, BG)
+        cv.text(PAD_L + 66, 57, "UP" if up else "DOWN", BG, 6)
+        closed = res.get("closed_at") or cd["t"][-1] + int(res["tf"]) * 60
+        minutes = int(res["tf"]) * expiry
+        clock = datetime.fromtimestamp(closed + minutes * 60, zone).strftime("%H:%M")
+        cv.text(PAD_L + 252, 52, f"ENTRY {price_str(price)}", TEXT)
+        cv.text(PAD_L + 252, 82, f"EXPIRY {clock} ({minutes} MIN)", TEXT)
 
     return cv.to_png()
