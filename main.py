@@ -32,6 +32,11 @@ try:
 except ImportError:
     chart = None          # без chart.py бот работает как раньше — только текстом
 
+try:
+    import journal        # журнал сигналов и проверка их результатов (файл journal.py рядом с main.py)
+except ImportError:
+    journal = None        # без journal.py бот работает как раньше, просто без журнала
+
 
 # ═════════════════════════ НАСТРОЙКИ ═════════════════════════
 
@@ -95,6 +100,7 @@ MAX_CANDLES = 1000
 CACHE_SEC = 20
 
 SUBSCRIBERS_FILE = os.path.join(BASE_DIR, "subscribers.json")
+JOURNAL_FILE = os.path.join(BASE_DIR, "journal.json")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) SignalBot/1.0"}
 TZ = timezone(timedelta(hours=TZ_OFFSET))
@@ -766,6 +772,7 @@ HELP_TEXT = (
     "• /scan — найти самые сильные сигналы сейчас\n"
     "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
     "• /auto — присылать сильные сигналы автоматически\n"
+    "• /journal — реальные результаты присланных сигналов\n"
     "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
     "<b>Bybit</b> — вход, стоп-лосс и тейк-профиты (по ATR).\n"
     f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES} свечи). "
@@ -921,6 +928,31 @@ def save_subs():
         log.warning("Не удалось сохранить подписчиков: %s", e)
 
 
+JOURNAL = journal.Journal(JOURNAL_FILE, get_candles) if journal else None
+
+
+def journal_add(res, kind):
+    """Записывает присланный сигнал в журнал (только настоящие сигналы, не «ждать» и не закрытый рынок)."""
+    if JOURNAL is None or res.get("stale") or res["dir"] == "WAIT":
+        return
+    try:
+        JOURNAL.add(res, kind, EXPIRY_CANDLES)
+    except Exception:
+        log.exception("Не удалось записать сигнал в журнал")
+
+
+def journal_loop():
+    """Раз в минуту проверяет сигналы, у которых прошла экспирация, и записывает результат."""
+    while True:
+        try:
+            n = JOURNAL.settle()
+            if n:
+                log.info("Журнал: проверено результатов: %d", n)
+        except Exception:
+            log.exception("Ошибка проверки журнала")
+        time.sleep(60)
+
+
 def toggle_sub(chat_id):
     with _subs_lock:
         if chat_id in SUBS:
@@ -990,6 +1022,7 @@ def auto_cycle(sent_state, subs):
             if res.get("ok"):
                 state[r["symbol"]] = d   # запоминаем только доставленный сигнал: при сбое сети повторим в след. цикле
                 st["sent"] += 1
+                journal_add(r, "auto")
     return st
 
 
@@ -1045,6 +1078,79 @@ def format_status(chat_id):
     return "\n".join(lines)
 
 
+def _tally(items):
+    return tuple(sum(1 for e in items if e["result"] == r) for r in ("win", "loss", "tie"))
+
+
+def _tally_line(title, items):
+    w, l, t = _tally(items)
+    if w + l + t == 0:
+        return None
+    pct = f"{w / (w + l) * 100:.0f}%" if w + l else "—"
+    return f"• {title}: {pct} ({w}✅ {l}❌" + (f" {t}➖" if t else "") + ")"
+
+
+def _mmss(sec):
+    sec = int(sec)
+    return f"{sec // 60} мин {sec % 60} с"
+
+
+def format_journal():
+    """Реальные результаты сигналов, которые бот присылал: общий итог, по рынкам, по силе, опоздание сигнала."""
+    if JOURNAL is None:
+        return "📒 Журнал недоступен: рядом с main.py нет файла journal.py."
+    items = JOURNAL.snapshot()
+    if not items:
+        return ("📒 <b>Журнал сигналов</b>\nПока пуст. Бот записывает каждый присланный сигнал (авто и по запросу, "
+                "кроме «ждать») и после экспирации сам проверяет, куда пошла цена. Загляните сюда через несколько часов.")
+    done = [e for e in items if e["result"] in ("win", "loss", "tie")]
+    pending = sum(1 for e in items if e["result"] is None)
+    void = sum(1 for e in items if e["result"] == "void")
+    head = f"Записано: {len(items)} · проверено: {len(done)} · ждут экспирации: {pending}"
+    if void:
+        head += f" · не удалось проверить: {void}"
+    lines = ["📒 <b>Журнал сигналов</b>", head]
+
+    w, l, t = _tally(done)
+    if w + l:
+        e = edge((w, l, t))
+        profit = w * PAYOUT / 100 - l
+        lines += ["",
+                  f"<b>Итог:</b> {e['rate']:.1f}% побед из {w + l} сделок (ничьих: {t}); "
+                  f"при ставке 1$ на каждый сигнал: <b>{profit:+.2f}$</b>",
+                  f"С учётом числа сделок реальная точность лежит между {e['lo']:.0f}% и {e['hi']:.0f}%; "
+                  f"для безубытка при выплате {PAYOUT:.0f}% нужно {e['be']:.1f}%.",
+                  f"Вывод: {EDGE_TEXT[e['verdict']]}."]
+    elif done:
+        lines += ["", "Пока были только ничьи."]
+    else:
+        lines += ["", "Результатов пока нет: сигнал проверяется после экспирации."]
+
+    markets = [x for x in (_tally_line("Крипто (Bybit)", [e for e in done if e["source"] == "bybit"]),
+                           _tally_line("Форекс (Pocket Option)", [e for e in done if e["source"] != "bybit"])) if x]
+    strengths = [x for x in (_tally_line(f"сила {s}/6", [e for e in done if e["score"] == s])
+                             for s in sorted({e["score"] for e in done})) if x]
+    if markets:
+        lines += ["", "<b>По рынкам</b>"] + markets
+    if strengths:
+        lines += ["", "<b>По силе сигнала</b> (сильнее — точнее?)"] + strengths
+
+    delays = [e["delay"] for e in items if e.get("delay") is not None]
+    if delays:
+        lines += ["", f"⏱ Сигнал приходит в среднем через {_mmss(sum(delays) / len(delays))} после закрытия свечи "
+                      f"(максимум {_mmss(max(delays))}). Результат в журнале считается от закрытия свечи: "
+                      "если вы входили позже, у вас он мог быть другим."]
+
+    icon = {"win": "✅", "loss": "❌", "tie": "➖", "void": "⚪", None: "⏳"}
+    lines += ["", "<b>Последние сигналы</b>"]
+    for e in items[-5:][::-1]:
+        when = datetime.fromtimestamp(e["sent_at"], TZ).strftime("%d.%m %H:%M")
+        lines.append(f"{icon[e['result']]} {when} · {e['symbol']} {TF_LABEL.get(e['tf'], e['tf'])} · "
+                     f"{'вверх' if e['dir'] == 'BUY' else 'вниз'} {e['score']}/6")
+    lines += ["", "<i>Прошлые результаты не гарантируют будущих. Выводы можно делать от ~30 проверенных сделок.</i>"]
+    return "\n".join(lines)
+
+
 # ═════════════════════════ ОБРАБОТКА КОМАНД ═════════════════════════
 
 def do_signal(chat_id, symbol, source, tf):
@@ -1054,7 +1160,9 @@ def do_signal(chat_id, symbol, source, tf):
     except DataError as e:
         send(chat_id, f"⚠️ {escape(str(e))}")
         return
-    send_signal(chat_id, res, signal_keyboard(symbol, tf))
+    out = send_signal(chat_id, res, signal_keyboard(symbol, tf))
+    if out.get("ok"):
+        journal_add(res, "manual")
 
 
 def do_backtest(chat_id, symbol, source, tf):
@@ -1127,6 +1235,8 @@ def handle_text(chat_id, text):
         do_auto(chat_id)
     elif cmd == "/status":
         send(chat_id, format_status(chat_id), main_menu())
+    elif cmd == "/journal":
+        send(chat_id, format_journal(), main_menu())
     elif cmd == "/signal":
         parsed = symbol_and_tf(chat_id, args, "Напишите пару и таймфрейм: <code>/signal BTCUSDT 5</code>")
         if parsed:
@@ -1248,9 +1358,12 @@ def main():
         {"command": "backtest", "description": "Проверка на истории: /backtest EURUSD 1"},
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
         {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},
+        {"command": "journal", "description": "Журнал: реальные результаты сигналов"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()
+    if JOURNAL is not None:
+        threading.Thread(target=journal_loop, daemon=True).start()
     log.info("Бот @%s запущен. Откройте его в Telegram и нажмите /start. Остановить: Ctrl+C", username)
 
     pool = ThreadPoolExecutor(max_workers=8)

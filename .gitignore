@@ -5,3 +5,5 @@ env.txt
 subscribers.json
 __pycache__/
 *.pyc
+journal.json
+journal.json.tmp
