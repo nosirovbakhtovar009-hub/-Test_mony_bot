@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """
-Signal Bot — Telegram-бот технического анализа для Bybit и Pocket Option.
+Signal Bot — Telegram-бот технического анализа для Bybit, Pocket Option и FxPro.
 
 Откуда берутся цены (ключи не нужны):
   • Крипто (BTCUSDT, ETHUSDT ...) — публичный API Bybit.
   • Форекс (EURUSD, GBPUSD ...)   — котировки Yahoo Finance.
+  • FxPro / MetaTrader 5 (золото, серебро, нефть, индексы США + форекс) — котировки Yahoo Finance: золото и серебро
+    спот, нефть и индексы фьючерсы. У FxPro открытого API цен нет, а библиотека MetaTrader5 работает только на Windows.
   • OTC-пары Pocket Option не анализируются: у них нет публичного источника цен.
 
 Запуск:  python main.py
@@ -22,6 +24,7 @@ from bisect import bisect_right
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from html import escape, unescape
+from urllib.parse import quote
 
 import requests
 
@@ -78,10 +81,39 @@ ADX_MIN = env_num("ADX_MIN", 20, float)                 # ниже этого AD
 MTF_FILTER = env_num("MTF_FILTER", 1)                   # 1 — сигнал должен совпадать с трендом старшего таймфрейма
 CHART = env_num("CHART", 1)                             # 1 — присылать к сигналу картинку-график, 0 — только текст
 AUTO_REQUIRE_EDGE = env_num("AUTO_REQUIRE_EDGE", 1)     # 1 — не присылать авто-сигналы по парам, где история в минусе
+FXPRO_AUTO = env_num("FXPRO_AUTO", 1)                   # 1 — в авто-сигналы и скан входят инструменты FxPro (золото, нефть, индексы)
 MIN_TRADES = 30                                         # меньше сделок на истории — вывод о точности не делаем
 
 CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "TONUSDT", "LTCUSDT"]
 FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD"]
+
+# CFD FxPro / MetaTrader 5, которых нет среди форекс-пар: имя в боте → тикеры Yahoo (первый основной, второй запасной,
+# если по основному нет данных). Форекс-пары FxPro — те же, что в FOREX_PAIRS.
+# Котировки Yahoo ≠ котировки FxPro: у золота и серебра — спот (запас — фьючерс), у нефти и индексов — фьючерсы.
+# Поэтому в сигнале по этим инструментам рядом с ценой стоят расстояния до стопа и тейков: их можно отложить от
+# своей цены входа в MT5.
+FXPRO_ASSETS = {
+    "XAUUSD": {"tickers": ["XAUUSD=X", "GC=F"], "name": "Золото"},
+    "XAGUSD": {"tickers": ["XAGUSD=X", "SI=F"], "name": "Серебро"},
+    "WTI":    {"tickers": ["CL=F"], "name": "Нефть WTI"},
+    "BRENT":  {"tickers": ["BZ=F"], "name": "Нефть Brent"},
+    "US500":  {"tickers": ["ES=F"], "name": "S&P 500"},
+    "US100":  {"tickers": ["NQ=F"], "name": "Nasdaq 100"},
+    "US30":   {"tickers": ["YM=F"], "name": "Dow Jones"},
+}
+FXPRO_ALIASES = {
+    "GOLD": "XAUUSD", "XAU": "XAUUSD", "SILVER": "XAGUSD", "XAG": "XAGUSD",
+    "OIL": "WTI", "USOIL": "WTI", "CRUDE": "WTI", "WTIUSD": "WTI", "UKOIL": "BRENT", "BRENTUSD": "BRENT",
+    "SPX": "US500", "SP500": "US500", "SPX500": "US500", "SPX500USD": "US500",
+    "NAS100": "US100", "NASDAQ": "US100", "USTEC": "US100", "NDX": "US100", "NAS": "US100",
+    "DOW": "US30", "DJI": "US30", "DOW30": "US30", "DJ30": "US30",
+    "ЗОЛОТО": "XAUUSD", "СЕРЕБРО": "XAGUSD", "НЕФТЬ": "WTI", "БРЕНТ": "BRENT",
+}
+FXPRO_ALIASES.update({name: name for name in FXPRO_ASSETS})
+FXPRO_MENU = list(FXPRO_ASSETS) + FOREX_PAIRS    # кнопки в меню «FxPro · MT5»: сначала золото/нефть/индексы, потом форекс
+
+SL_ATR, TP1_ATR, TP2_ATR = 1.5, 1.5, 3.0         # стоп и тейки в ATR (для Bybit, FxPro и форекса)
+LEVELS_HOLD = 24                                  # в истории по стопу/тейку сделка живёт не дольше стольких свечей
 
 CRYPTO_BASES = {p[:-4] for p in CRYPTO_PAIRS} | {"ADA", "AVAX", "LINK", "DOT", "TRX", "BCH", "MATIC", "SHIB"}
 FX_CODES = {"EUR", "USD", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"}
@@ -167,24 +199,44 @@ def fetch_bybit(symbol, tf):
     }
 
 
+class NoData(DataError):
+    """Источник не знает такого тикера или вернул слишком мало свечей: можно попробовать запасной тикер."""
+
+
+def yahoo_tickers(symbol):
+    """Тикеры Yahoo по порядку: форекс-пара EURUSD → [EURUSD=X], инструмент FxPro (XAUUSD, US500 ...) → из FXPRO_ASSETS."""
+    asset = FXPRO_ASSETS.get(symbol)
+    return list(asset["tickers"]) if asset else [f"{symbol}=X"]
+
+
 def fetch_yahoo(symbol, tf):
+    err = None
+    for ticker in yahoo_tickers(symbol):
+        try:
+            return fetch_yahoo_ticker(symbol, ticker, tf)
+        except NoData as e:    # нет данных по этому тикеру — пробуем запасной; сетевые ошибки сразу наружу
+            err = e
+    raise err
+
+
+def fetch_yahoo_ticker(symbol, ticker, tf):
     interval, rng = YAHOO_TF[tf]
     try:
         r = requests.get(
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}=X",
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(ticker, safe='=')}",
             params={"interval": interval, "range": rng}, headers=UA, timeout=15,
         )
     except requests.RequestException as e:
-        raise DataError(f"Нет связи с источником котировок форекс ({e.__class__.__name__}).")
+        raise DataError(f"Нет связи с источником котировок форекс и FxPro ({e.__class__.__name__}).")
     if r.status_code == 429:
-        raise DataError("Источник котировок форекс временно ограничил запросы. Попробуйте через минуту.")
+        raise DataError("Источник котировок форекс и FxPro временно ограничил запросы. Попробуйте через минуту.")
     try:
         data = r.json()
     except ValueError:
-        raise DataError(f"Источник котировок форекс ответил кодом {r.status_code}. Попробуйте позже.")
+        raise DataError(f"Источник котировок форекс и FxPro ответил кодом {r.status_code}. Попробуйте позже.")
     chart = data.get("chart") or {}
     if chart.get("error") or not chart.get("result"):
-        raise DataError(f"Нет данных по паре {symbol}.")
+        raise NoData(f"Нет данных по паре {symbol}.")
     res = chart["result"][0]
     q = ((res.get("indicators") or {}).get("quote") or [{}])[0]
     rows = [
@@ -193,14 +245,14 @@ def fetch_yahoo(symbol, tf):
         if None not in row
     ]
     if len(rows) < 80:
-        raise DataError(f"Слишком мало данных по {symbol} для анализа.")
+        raise NoData(f"Слишком мало данных по {symbol} для анализа.")
     last_price = (res.get("meta") or {}).get("regularMarketPrice") or rows[-1][4]
     # Берём только ЗАКРЫТЫЕ свечи: время открытия + длина свечи уже в прошлом. Yahoo иногда добавляет в конец
     # лишнюю строку с текущей ценой, поэтому «отбросить одну последнюю» недостаточно.
     size, now = int(tf) * 60, time.time()
     rows = [row for row in rows if row[0] + size <= now][-MAX_CANDLES:]
     if len(rows) < 80:
-        raise DataError(f"Слишком мало закрытых свечей по {symbol} для анализа.")
+        raise NoData(f"Слишком мало закрытых свечей по {symbol} для анализа.")
     return {
         "t": [int(x[0]) for x in rows],
         "o": [float(x[1]) for x in rows],
@@ -499,12 +551,16 @@ def analyze(symbol, source, tf):
     raw = direction(ev["score"])
     ok, why = check_filters(ind, last, raw, tf)
     closed_at = cd["t"][-1] + int(tf) * 60
-    stale = source == "yahoo" and time.time() - closed_at > max(3 * int(tf) * 60, 15 * 60)
+    # Закрытый рынок: последняя свеча давно в прошлом. У фьючерсов Yahoo бывает запаздывание, поэтому порог у FxPro шире.
+    stale = source != "bybit" and time.time() - closed_at > max(3 * int(tf) * 60, (30 if source == "fxpro" else 15) * 60)
     res = {"symbol": symbol, "source": source, "tf": tf, "cd": cd, "ind": ind, "ev": ev,
            "raw_dir": raw, "dir": raw if ok else "WAIT", "blocked": "" if ok else why,
            "closed_at": closed_at, "stale": stale}
     if res["dir"] != "WAIT":
-        res["edge"] = edge(backtest(res))
+        if source == "fxpro":   # торговля по стопу и тейку, а не по экспирации — историю считаем так же
+            res["edge"] = edge(backtest_levels(res), be=100 / (1 + TP1_ATR / SL_ATR), kind="levels")
+        else:
+            res["edge"] = edge(backtest(res))
     return res
 
 
@@ -534,6 +590,46 @@ def backtest(res, expiry=EXPIRY_CANDLES, filtered=True):
     return wins, losses, ties
 
 
+def backtest_levels(res, filtered=True, hold=LEVELS_HOLD):
+    """История для торговли по стопу и тейку (FxPro / MT5): вход по закрытию сигнальной свечи, стоп SL_ATR·ATR,
+    тейк 1 TP1_ATR·ATR. Что сработало первым — то и итог. Если в одной свече задеты и стоп, и тейк, считаем
+    убыток (худший случай). Не дошла ни до стопа, ни до тейка за `hold` свечей — «ничья». Сделки не накладываются;
+    сделку, которая ещё не закончилась к концу данных, не считаем. Спред и комиссия не учтены."""
+    ind, cd, tf = res["ind"], res["cd"], res["tf"]
+    c, hi, lo = cd["c"], cd["h"], cd["l"]
+    wins = losses = ties = 0
+    n, i = len(c), 1
+    while i < n - 1:
+        ev = evaluate(ind, i)
+        d = direction(ev["score"]) if ev else "WAIT"
+        if d != "WAIT" and filtered and not check_filters(ind, i, d, tf)[0]:
+            d = "WAIT"
+        if d == "WAIT":
+            i += 1
+            continue
+        sgn, a = (1 if d == "BUY" else -1), ev["atr"]
+        stop, take = c[i] - sgn * SL_ATR * a, c[i] + sgn * TP1_ATR * a
+        last = min(n - 1, i + hold)
+        outcome, j = None, i + 1
+        while j <= last:
+            if (lo[j] <= stop) if sgn > 0 else (hi[j] >= stop):    # стоп (в спорной свече он важнее)
+                outcome = "loss"
+                break
+            if (hi[j] >= take) if sgn > 0 else (lo[j] <= take):
+                outcome = "win"
+                break
+            j += 1
+        if outcome is None:
+            if last < i + hold:    # данные кончились раньше, чем сделка закрылась — не считаем
+                break
+            outcome = "tie"
+        wins += outcome == "win"
+        losses += outcome == "loss"
+        ties += outcome == "tie"
+        i = min(j, last) + 1
+    return wins, losses, ties
+
+
 def wilson(wins, n, z=1.96):
     """95%-й доверительный интервал для доли побед (нижняя и верхняя граница, в %)."""
     if n == 0:
@@ -544,11 +640,13 @@ def wilson(wins, n, z=1.96):
     return max(0.0, centre - half) * 100, min(1.0, centre + half) * 100
 
 
-def edge(bt):
-    """Оценка истории: хватает ли побед, чтобы быть выше безубытка, и можно ли в этом быть уверенным."""
+def edge(bt, be=None, kind="expiry"):
+    """Оценка истории: хватает ли побед, чтобы быть выше безубытка, и можно ли в этом быть уверенным.
+    be — безубыток в %, по умолчанию из выплаты Pocket Option; для стопа и тейка передаётся свой."""
     wins, losses, _ = bt
     n = wins + losses
-    be = 100 / (1 + PAYOUT / 100)
+    if be is None:
+        be = 100 / (1 + PAYOUT / 100)
     rate = wins / n * 100 if n else 0.0
     lo, hi = wilson(wins, n)
     if n < MIN_TRADES:
@@ -562,7 +660,7 @@ def edge(bt):
     # skip — только при доказанном минусе (≥30 сделок и даже верхняя граница интервала ниже безубытка).
     # Просто «процент ниже безубытка» на малой выборке — это шум, по нему сигналы не отсекаем.
     return {"n": n, "wins": wins, "rate": rate, "lo": lo, "hi": hi, "be": be, "verdict": verdict,
-            "skip": verdict == "bad"}
+            "skip": verdict == "bad", "kind": kind}
 
 
 # ═════════════════════════ ТЕКСТЫ ═════════════════════════
@@ -572,6 +670,8 @@ def resolve_symbol(raw):
     s = raw.upper().replace("/", "").replace("-", "").replace("_", "").strip()
     if "OTC" in s:
         return "OTC", None
+    if s in FXPRO_ALIASES:
+        return FXPRO_ALIASES[s], "fxpro"
     if s.endswith("USDT") and len(s) > 4:
         return s, "bybit"
     if s in CRYPTO_BASES:
@@ -623,24 +723,44 @@ def edge_line(e):
         return "📊 История: по этой паре сделок по правилам не было — проверить точность нельзя."
     if e["n"] < 10:
         return f"📊 История этой пары: сделок по правилам всего {e['n']} — для оценки точности это слишком мало."
+    if e.get("kind") == "levels":
+        return (f"📊 История: {e['rate']:.0f}% сделок дошли до тейка 1 раньше стопа, всего {e['n']} "
+                f"(доверит. интервал {e['lo']:.0f}–{e['hi']:.0f}%, безубыток {e['be']:.0f}% без учёта спреда) — "
+                f"{EDGE_TEXT[e['verdict']]}")
     return (f"📊 История этой пары: {e['rate']:.0f}% побед на {e['n']} сделках "
             f"(доверит. интервал {e['lo']:.0f}–{e['hi']:.0f}%, безубыток {e['be']:.0f}%) — {EDGE_TEXT[e['verdict']]}")
 
 
 def trade_levels(res):
-    """Стоп-лосс и тейки по ATR. Только для крипты (Bybit) и только когда есть сигнал; для остального None."""
-    if res["source"] != "bybit" or res["dir"] == "WAIT":
+    """Стоп-лосс и тейки по ATR для сигнала: Bybit, форекс-пары (для MT5) и инструменты FxPro. «Ждать» и закрытый рынок — None."""
+    if res["dir"] == "WAIT" or res.get("stale"):
         return None
     price, a = res["cd"]["last"], res["ev"]["atr"]
     sgn = 1 if res["dir"] == "BUY" else -1
-    return {"sl": price - sgn * 1.5 * a, "tp1": price + sgn * 1.5 * a, "tp2": price + sgn * 3 * a}
+    return {"sl": price - sgn * SL_ATR * a, "tp1": price + sgn * TP1_ATR * a, "tp2": price + sgn * TP2_ATR * a}
+
+
+def fmt_dist(x):
+    """Расстояние до уровня со знаком: +3.20, −0.0015."""
+    a = abs(x)
+    s = f"{a:,.1f}".replace(",", " ") if a >= 100 else (f"{a:.2f}" if a >= 1 else f"{a:.4f}")
+    return ("+" if x >= 0 else "−") + s
 
 
 def format_signal(res):
     sym, tf, ev, d = res["symbol"], res["tf"], res["ev"], res["dir"]
-    src = "Bybit" if res["source"] == "bybit" else "Форекс"
-    lines = [f"{DIR_ICON[d]} <b>{sym}</b> · {TF_LABEL[tf]} · {src}"]
+    fxpro = res["source"] == "fxpro"
+    src = {"bybit": "Bybit", "fxpro": "FxPro · MT5"}.get(res["source"], "Форекс")
+    asset = FXPRO_ASSETS.get(sym, {}).get("name")
+    lines = [f"{DIR_ICON[d]} <b>{sym}</b>" + (f" ({asset})" if asset else "") + f" · {TF_LABEL[tf]} · {src}"]
 
+    if res["stale"] and fxpro:
+        lines += [
+            "", "⏸ <b>Рынок сейчас закрыт</b> (выходные или перерыв в торгах).",
+            f"Последняя свеча: {fmt_time(res['closed_at'])}",
+            "", "Пока рынок закрыт, можно проверить стратегию на истории — кнопка ниже.",
+        ]
+        return "\n".join(lines)
     if res["stale"]:
         lines += [
             "", "⏸ <b>Рынок форекс сейчас закрыт</b> (выходные или пауза в торгах).",
@@ -669,15 +789,24 @@ def format_signal(res):
             f"💰 Цена: {fmt_price(price)}",
         ]
         lv = trade_levels(res)
-        if lv:
+        if lv and res["source"] != "yahoo":      # у форекс-пар уровни идут одной строкой в блоке MT5 ниже
+            dist = (lambda k: f"  ({fmt_dist(lv[k] - price)})") if fxpro else (lambda k: "")
             lines += [
-                f"🛑 Стоп-лосс: {fmt_price(lv['sl'])}",
-                f"🎯 Тейк 1: {fmt_price(lv['tp1'])}",
-                f"🎯 Тейк 2: {fmt_price(lv['tp2'])}",
+                f"🛑 Стоп-лосс: {fmt_price(lv['sl'])}{dist('sl')}",
+                f"🎯 Тейк 1: {fmt_price(lv['tp1'])}{dist('tp1')}",
+                f"🎯 Тейк 2: {fmt_price(lv['tp2'])}{dist('tp2')}",
             ]
-        po_name = f"{sym[:-4]}/USD" if res["source"] == "bybit" else f"{sym[:3]}/{sym[3:]}"
-        lines += ["", f"📱 Pocket Option ({po_name}): <b>{'ВВЕРХ ⬆️' if buy else 'ВНИЗ ⬇️'}</b>, "
-                      f"экспирация {int(tf) * EXPIRY_CANDLES} мин"]
+        if fxpro:
+            lines += ["", f"📱 FxPro · MetaTrader 5 ({sym}): <b>{'BUY' if buy else 'SELL'}</b> по рынку",
+                      "<i>Цена здесь с Yahoo и может отличаться от вашей в MT5: отложите стоп и тейки "
+                      "на тех же расстояниях (в скобках) от своей цены входа.</i>"]
+        else:
+            po_name = f"{sym[:-4]}/USD" if res["source"] == "bybit" else f"{sym[:3]}/{sym[3:]}"
+            lines += ["", f"📱 Pocket Option ({po_name}): <b>{'ВВЕРХ ⬆️' if buy else 'ВНИЗ ⬇️'}</b>, "
+                          f"экспирация {int(tf) * EXPIRY_CANDLES} мин"]
+        if lv and res["source"] == "yahoo":
+            lines += [f"📈 FxPro · MT5 ({sym}): <b>{'BUY' if buy else 'SELL'}</b> · SL {fmt_price(lv['sl'])} · "
+                      f"TP1 {fmt_price(lv['tp1'])} · TP2 {fmt_price(lv['tp2'])}"]
         if res.get("edge"):
             lines += ["", edge_line(res["edge"])]
 
@@ -699,7 +828,52 @@ def backtest_block(title, bt):
             f"Побед: <b>{rate:.1f}%</b> · итог при ставке 1$: <b>{profit:+.2f}$</b>"]
 
 
+def backtest_block_levels(title, bt):
+    wins, losses, ties = bt
+    if wins + losses + ties == 0:
+        return [f"<b>{title}</b>", "Сделок не было."]
+    rate = f"{wins / (wins + losses) * 100:.1f}%" if wins + losses else "—"
+    return [f"<b>{title}</b>",
+            f"Сделок: {wins + losses + ties} (✅ тейк {wins} · ❌ стоп {losses} · ➖ ни то ни другое {ties})",
+            f"Дошли до тейка раньше стопа: <b>{rate}</b> · итог: <b>{wins - losses:+d} R</b> "
+            f"(1 R = размер стопа)"]
+
+
+def format_backtest_levels(res):
+    """Проверка на истории для FxPro / MT5: торговля по стопу и тейку 1, а не по экспирации."""
+    sym, tf, c = res["symbol"], res["tf"], res["cd"]["c"]
+    raw, flt = backtest_levels(res, filtered=False), backtest_levels(res, filtered=True)
+    e = edge(flt, be=100 / (1 + TP1_ATR / SL_ATR), kind="levels")
+    hours = len(c) * int(tf) / 60
+    period = f"{hours:.0f} ч" if hours < 48 else f"{hours / 24:.0f} дн"
+    on = [name for name, active in (("ADX", ADX_MIN > 0), ("старший ТФ", MTF_FILTER)) if active]
+    lines = [
+        f"📈 <b>Проверка на истории · {sym} · {TF_LABEL[tf]} · FxPro / MT5</b>",
+        f"Период: последние {period} ({len(c)} свечей)",
+        f"Правило: сигнал при силе ≥ {MIN_SCORE}/6, вход по закрытию свечи, стоп и тейк 1 — по {SL_ATR:g} ATR. "
+        f"Что сработало первым, то и итог (если в одной свече оба — считаем стоп). "
+        f"Сделка живёт до {LEVELS_HOLD} свечей. Сделки не накладываются друг на друга.", "",
+        *backtest_block_levels("Без фильтров", raw), "",
+        *backtest_block_levels("С фильтрами (" + ", ".join(on) + ")" if on else "С фильтрами (выключены)", flt), "",
+        f"Для безубытка при стопе = тейку нужно {e['be']:.0f}% побед; спред и комиссию FxPro это не учитывает, "
+        f"так что нужно чуть больше.",
+    ]
+    if e["n"]:
+        lines.append(f"С учётом малого числа сделок реальная точность лежит где-то между {e['lo']:.0f}% и {e['hi']:.0f}%.")
+    lines += ["", f"Вывод: {EDGE_TEXT[e['verdict']]}."]
+    if e["verdict"] == "bad":
+        lines.append("👎 На этом инструменте и таймфрейме правила не оправдываются — лучше не торговать."
+                     + (" Авто-сигналы по нему бот не присылает." if AUTO_REQUIRE_EDGE else ""))
+    elif e["n"] >= 10 and e["rate"] < e["be"]:
+        lines.append("⚠️ На этом отрезке результат ниже безубытка, но сделок мало — это ещё не окончательный вывод.")
+    lines += ["", "<i>Прошлые результаты не гарантируют будущих. Бот видит около 1000 последних свечей, "
+                  "поэтому сделок часто мало: чем их меньше, тем сильнее разброс.</i>"]
+    return "\n".join(lines)
+
+
 def format_backtest(res):
+    if res["source"] == "fxpro":
+        return format_backtest_levels(res)
     sym, tf, c = res["symbol"], res["tf"], res["cd"]["c"]
     raw, flt = backtest(res, filtered=False), backtest(res, filtered=True)
     e = edge(flt)
@@ -746,8 +920,12 @@ def format_scan(results, tf):
             lines.append(f"⚪ {r['symbol']} — ждать ({s:+d})")
     if not ok:
         lines.append("Нет данных для анализа.")
-    if closed:
-        lines += ["", f"⏸ Форекс закрыт — {len(closed)} пар пропущено (на Pocket Option сейчас только OTC)."]
+    closed_fx = [r for r in closed if r["source"] != "fxpro"]
+    closed_fp = [r for r in closed if r["source"] == "fxpro"]
+    if closed_fx:
+        lines += ["", f"⏸ Форекс закрыт — {len(closed_fx)} пар пропущено (на Pocket Option сейчас только OTC)."]
+    if closed_fp:
+        lines += ["", "⏸ FxPro · MT5: рынок закрыт — " + ", ".join(r["symbol"] for r in closed_fp) + "."]
     if errors:
         lines += ["", "⚠️ Не удалось получить: " + ", ".join(r["symbol"] for r in errors)]
         lines += [escape(m) for m in sorted({r["error"] for r in errors})]
@@ -776,7 +954,10 @@ HELP_TEXT = (
     "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
     "<b>Bybit</b> — вход, стоп-лосс и тейк-профиты (по ATR).\n"
     f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES} свечи). "
-    "Крипто-сигналы подходят и для пар BTC/USD, ETH/USD на Pocket Option.\n\n"
+    "Крипто-сигналы подходят и для пар BTC/USD, ETH/USD на Pocket Option.\n"
+    "<b>FxPro · MetaTrader 5</b> — золото, серебро, нефть, индексы США и форекс: BUY/SELL, стоп-лосс и тейки "
+    "(по ATR). Напишите <code>XAUUSD</code>, <code>золото</code>, <code>US500 15</code> или нажмите кнопку «FxPro». "
+    "Цены берутся с Yahoo, в вашем MT5 они чуть другие — смотрите на расстояния до стопа и тейков.\n\n"
     f"ℹ️ {OTC_TEXT}\n\n"
     "⚠️ Ни один бот не угадывает рынок всегда. Сигнал — подсказка, а не гарантия. "
     "Перед торговлей проверьте пару через /backtest и потренируйтесь на демо-счёте."
@@ -792,6 +973,7 @@ def btn(text, data):
 def main_menu():
     return {"inline_keyboard": [
         [btn("₿ Крипто · Bybit", "menu:crypto"), btn("💱 Форекс · Pocket Option", "menu:forex")],
+        [btn("🏦 FxPro · MetaTrader 5", "menu:fxpro")],
         [btn("🔍 Скан рынка", f"scan:{DEFAULT_TF}"), btn("🔔 Авто-сигналы", "auto")],
         [btn("ℹ️ Помощь", "help")],
     ]}
@@ -876,7 +1058,8 @@ def make_chart(res):
     if not CHART or chart is None or res.get("stale"):
         return None
     try:
-        return chart.render(res, fmt_price, TZ_OFFSET, EXPIRY_CANDLES, trade_levels(res))
+        expiry = None if res["source"] == "fxpro" else EXPIRY_CANDLES   # у FxPro экспирации нет
+        return chart.render(res, fmt_price, TZ_OFFSET, expiry, trade_levels(res))
     except Exception:
         log.exception("Не удалось нарисовать график %s", res.get("symbol"))
         return None
@@ -933,7 +1116,8 @@ JOURNAL = journal.Journal(JOURNAL_FILE, get_candles) if journal else None
 
 def journal_add(res, kind):
     """Записывает присланный сигнал в журнал (только настоящие сигналы, не «ждать» и не закрытый рынок)."""
-    if JOURNAL is None or res.get("stale") or res["dir"] == "WAIT":
+    # FxPro торгуется по стопу и тейку, а журнал проверяет итог через экспирацию — для них он дал бы чужие цифры
+    if JOURNAL is None or res.get("stale") or res["dir"] == "WAIT" or res["source"] == "fxpro":
         return
     try:
         JOURNAL.add(res, kind, EXPIRY_CANDLES)
@@ -969,6 +1153,8 @@ def toggle_sub(chat_id):
 
 def scan(tf):
     pairs = [(s, "bybit") for s in CRYPTO_PAIRS] + [(s, "yahoo") for s in FOREX_PAIRS]
+    if FXPRO_AUTO:
+        pairs += [(s, "fxpro") for s in FXPRO_ASSETS]
 
     def job(pair):
         try:
@@ -1036,7 +1222,7 @@ def auto_loop():
                 st = auto_cycle(sent_state, subs)
                 LAST_CYCLE.clear()
                 LAST_CYCLE.update(st)
-                log.info("Авто: пар %d (ошибок %d, форекс закрыт %d) · сигналов до фильтров %d, после %d · "
+                log.info("Авто: пар %d (ошибок %d, рынок закрыт %d) · сигналов до фильтров %d, после %d · "
                          "отправлено %d, уже были %d, отсеяно по истории %d",
                          st["pairs"], st["errors"], st["closed"], st["raw"], st["live"],
                          st["sent"], st["repeat"], st["skipped_edge"])
@@ -1065,7 +1251,7 @@ def format_status(chat_id):
     lines += [
         "", f"<b>Последняя проверка</b> {ago // 60} мин {ago % 60} с назад:",
         f"• пар проверено: {st['pairs'] - st['errors']} из {st['pairs']}"
-        + (f" (форекс закрыт: {st['closed']})" if st["closed"] else ""),
+        + (f" (рынок закрыт: {st['closed']})" if st["closed"] else ""),
         f"• сигналов по индикаторам: {st['raw']}, после фильтров: {st['live']}",
         f"• отправлено: {st['sent']}, уже отправляли ранее: {st['repeat']}, отсеяно по истории: {st['skipped_edge']}",
     ]
@@ -1184,7 +1370,8 @@ def do_scan(chat_id, tf):
 def do_auto(chat_id):
     if toggle_sub(chat_id):
         send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nКаждые {AUTO_INTERVAL_MIN} мин проверяю "
-                      f"{len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на таймфрейме {TF_LABEL[AUTO_TF]} "
+                      f"{len(CRYPTO_PAIRS) + len(FOREX_PAIRS) + (len(FXPRO_ASSETS) if FXPRO_AUTO else 0)} "
+                      f"инструментов на таймфрейме {TF_LABEL[AUTO_TF]} "
                       f"и пишу, когда появляется сигнал силой ≥ {MIN_SCORE}/6, прошедший фильтры."
                       + (" Пары, где история статистически в минусе, пропускаю." if AUTO_REQUIRE_EDGE else "")
                       + "\nПочему нет сигналов: /status. Выключить: /auto")
@@ -1206,8 +1393,8 @@ def symbol_and_tf(chat_id, args, usage):
         send(chat_id, "ℹ️ " + OTC_TEXT)
         return None
     if symbol is None:
-        send(chat_id, f"Не знаю пару «{escape(args[0])}». Примеры: <code>BTCUSDT</code>, <code>EURUSD</code>. "
-                      "Список: /pairs")
+        send(chat_id, f"Не знаю пару «{escape(args[0])}». Примеры: <code>BTCUSDT</code>, <code>EURUSD</code>, "
+                      "<code>XAUUSD</code>. Список: /pairs")
         return None
     tf = TF_ALIASES.get(rest[0].lower()) if rest else DEFAULT_TF
     if tf is None:
@@ -1226,7 +1413,9 @@ def handle_text(chat_id, text):
         send(chat_id, HELP_TEXT, main_menu())
     elif cmd == "/pairs":
         send(chat_id, "<b>Крипто (Bybit, круглосуточно):</b>\n" + ", ".join(CRYPTO_PAIRS)
-             + "\n\n<b>Форекс (Pocket Option, по будням):</b>\n" + ", ".join(FOREX_PAIRS)
+             + "\n\n<b>Форекс (Pocket Option, FxPro · MT5, по будням):</b>\n" + ", ".join(FOREX_PAIRS)
+             + "\n\n<b>FxPro · MT5 (по будням):</b>\n"
+             + ", ".join(f"{s} ({a['name']})" for s, a in FXPRO_ASSETS.items())
              + "\n\nМожно написать и другую пару Bybit, например <code>AVAXUSDT</code>.", main_menu())
     elif cmd == "/scan":
         tf = TF_ALIASES.get(args[0].lower()) if args else DEFAULT_TF
@@ -1262,6 +1451,12 @@ def handle_callback(chat_id, data):
         note = ("\n\n⏸ Сейчас выходные: форекс закрыт, на Pocket Option только OTC. "
                 "Сигналов не будет, но работает проверка на истории.") if forex_weekend() else ""
         send(chat_id, f"💱 <b>Форекс · Pocket Option</b>\nВыберите пару:{note}", pairs_keyboard(FOREX_PAIRS))
+    elif kind == "menu" and rest == "fxpro":
+        note = ("\n\n⏸ Сейчас выходные: рынки закрыты. Сигналов не будет, но работает проверка на истории."
+                if forex_weekend() else "")
+        send(chat_id, "🏦 <b>FxPro · MetaTrader 5</b>\nВыберите инструмент. По золоту, серебру, нефти и индексам "
+                      "бот даёт BUY/SELL, стоп-лосс и тейки; форекс-пары — то же плюс Pocket Option."
+                      f"\n<i>Цены с Yahoo, у FxPro чуть другие.</i>{note}", pairs_keyboard(FXPRO_MENU))
     elif kind == "menu":
         send(chat_id, HELP_TEXT, main_menu())
     elif kind in ("sig", "bt"):

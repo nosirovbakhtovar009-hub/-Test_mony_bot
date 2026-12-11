@@ -170,8 +170,8 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
 
     res      — словарь из analyze(): свечи cd, индикаторы ind, направление dir, оценка ev;
     fmt_price — функция форматирования цены;
-    expiry   — экспирация Pocket Option в свечах (рисуется вертикальной линией при сигнале);
-    levels   — {"sl", "tp1", "tp2"} для крипты или None.
+    expiry   — экспирация Pocket Option в свечах (рисуется вертикальной линией при сигнале); None — без линии;
+    levels   — {"sl", "tp1", "tp2"} (Bybit, FxPro, форекс с сигналом) или None.
     """
     cd, ind = res["cd"], res["ind"]
     n = len(cd["c"])
@@ -180,7 +180,7 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
     opens, highs, lows, closes = (cd[k][first:] for k in ("o", "h", "l", "c"))
     price = cd["last"]
     d = res["dir"]
-    extra = max(8, expiry + 2) if d != "WAIT" else 8
+    extra = max(8, expiry + 2) if (d != "WAIT" and expiry) else 8
     slots = m + extra
 
     x0, x1, y0, y1 = PAD_L, W - PAD_R, PAD_T, H - PAD_B
@@ -270,8 +270,8 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
         cv.hdash(x0, x1, y, color)
         cv.text(x1 - text_width(label, 2) - 6, y - 17, label, color, 2)
 
-    # Экспирация Pocket Option
-    if d != "WAIT":
+    # Экспирация Pocket Option (у инструментов FxPro её нет: expiry=None)
+    if d != "WAIT" and expiry:
         ex = int(x0 + sw * (m + expiry))
         if ex < x1:
             cv.vdash(ex, y0, y1, DIM)
