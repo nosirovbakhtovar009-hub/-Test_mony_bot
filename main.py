@@ -70,12 +70,17 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DEFAULT_TF = os.getenv("DEFAULT_TIMEFRAME", "5")        # таймфрейм по умолчанию, минут
 AUTO_TF = os.getenv("AUTO_TIMEFRAME", "5")              # таймфрейм для авто-сигналов
 AUTO_INTERVAL_MIN = env_num("AUTO_INTERVAL_MIN", 5)     # как часто проверять рынок для авто-сигналов
-MIN_SCORE = env_num("MIN_SCORE", 4)                     # минимальная сила сигнала (из 6)
+MIN_SCORE_NORMAL = env_num("MIN_SCORE", 4)              # режим «Обычный»: минимальная сила сигнала (из 6)
+ADX_MIN_NORMAL = env_num("ADX_MIN", 20, float)          # режим «Обычный»: ниже этого ADX сигналов нет (0 — фильтр выключен)
+MIN_SCORE_STRONG = max(env_num("STRONG_MIN_SCORE", 5), MIN_SCORE_NORMAL)         # режим «Только сильные» (по умолчанию)
+ADX_MIN_STRONG = max(env_num("STRONG_ADX_MIN", 25, float), ADX_MIN_NORMAL)
+MIN_SCORE, ADX_MIN = MIN_SCORE_STRONG, ADX_MIN_STRONG   # действующие пороги: их меняет переключатель режима (set_mode)
+MODE = "strong"
 EXPIRY_CANDLES = env_num("EXPIRY_CANDLES", 3)           # экспирация Pocket Option, в свечах
 PAYOUT = env_num("PAYOUT", 85, float)                   # выплата Pocket Option, % (для расчёта безубытка)
 TZ_OFFSET = env_num("TZ_OFFSET", 5)                     # ваш часовой пояс (UTC+5 — Душанбе)
-ADX_MIN = env_num("ADX_MIN", 20, float)                 # ниже этого ADX рынок «боковик», сигналов нет (0 — фильтр выключен)
 MTF_FILTER = env_num("MTF_FILTER", 1)                   # 1 — сигнал должен совпадать с трендом старшего таймфрейма
+RESULT_NOTIFY = env_num("RESULT_NOTIFY", 1)             # 1 — присылать в чат итог каждого сигнала после экспирации
 CHART = env_num("CHART", 1)                             # 1 — присылать к сигналу картинку-график, 0 — только текст
 AUTO_REQUIRE_EDGE = env_num("AUTO_REQUIRE_EDGE", 1)     # 1 — не присылать авто-сигналы по парам, где история в минусе
 MIN_TRADES = 30                                         # меньше сделок на истории — вывод о точности не делаем
@@ -101,12 +106,58 @@ CACHE_SEC = 20
 
 SUBSCRIBERS_FILE = os.path.join(BASE_DIR, "subscribers.json")
 JOURNAL_FILE = os.path.join(BASE_DIR, "journal.json")
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) SignalBot/1.0"}
 TZ = timezone(timedelta(hours=TZ_OFFSET))
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s", datefmt="%H:%M:%S")
 log = logging.getLogger("signal_bot")
+
+# ═════════════════════════ РЕЖИМ СИГНАЛОВ ═════════════════════════
+
+MODES = {
+    "strong": {"title": "🎯 Только сильные", "short": "только сильные"},
+    "normal": {"title": "📈 Обычный", "short": "обычный"},
+}
+MODE_ALIASES = {"strong": "strong", "strict": "strong", "сильные": "strong", "строгий": "strong",
+                "normal": "normal", "usual": "normal", "обычный": "normal", "обычные": "normal"}
+
+
+def mode_limits(name):
+    """Пороги режима: (минимальная сила сигнала из 6, минимальный ADX)."""
+    return (MIN_SCORE_STRONG, ADX_MIN_STRONG) if name == "strong" else (MIN_SCORE_NORMAL, ADX_MIN_NORMAL)
+
+
+def set_mode(name, persist=True):
+    """Переключает режим: пороги силы и ADX меняются сразу, без перезапуска; выбор сохраняется в settings.json."""
+    global MODE, MIN_SCORE, ADX_MIN
+    if name not in MODES:
+        return False
+    MODE = name
+    MIN_SCORE, ADX_MIN = mode_limits(name)
+    if persist:
+        tmp = SETTINGS_FILE + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"mode": name}, f)
+            os.replace(tmp, SETTINGS_FILE)
+        except OSError as e:
+            log.warning("Не удалось сохранить режим: %s", e)
+    return True
+
+
+def load_mode():
+    """Берёт сохранённый режим; если файла нет или он испорчен — «Только сильные»."""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            name = json.load(f).get("mode")
+    except (FileNotFoundError, ValueError, OSError, AttributeError):
+        name = None
+    set_mode(name if name in MODES else "strong", persist=False)
+
+
+load_mode()
 
 
 # ═════════════════════════ ДАННЫЕ ═════════════════════════
@@ -759,28 +810,44 @@ def format_scan(results, tf):
     return "\n".join(lines), strong
 
 
-HELP_TEXT = (
-    "👋 <b>Сигнальный бот · Bybit + Pocket Option</b>\n\n"
-    "Анализирую графики по 6 индикаторам (тренд EMA50, EMA 9/21, MACD, RSI, стохастик, Боллинджер). "
-    "Каждый голосует «вверх» или «вниз», сумма голосов — сила сигнала. "
-    f"Сигнал даётся, когда сила ≥ {MIN_SCORE} из 6.\n\n"
-    "<b>Фильтры точности.</b> Сигнал не выдаётся, если рынок в боковике (низкий ADX) или идёт против "
-    "тренда старшего таймфрейма. В каждом сигнале есть строка «История этой пары» — как те же правила "
-    "сработали на последних свечах.\n\n"
-    "<b>Как пользоваться</b>\n"
-    "• Кнопки ниже или просто напишите пару: <code>BTCUSDT</code>, <code>EURUSD 1</code>, <code>eth 15</code>\n"
-    "• /scan — найти самые сильные сигналы сейчас\n"
-    "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
-    "• /auto — присылать сильные сигналы автоматически\n"
-    "• /journal — реальные результаты присланных сигналов\n"
-    "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
-    "<b>Bybit</b> — вход, стоп-лосс и тейк-профиты (по ATR).\n"
-    f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES} свечи). "
-    "Крипто-сигналы подходят и для пар BTC/USD, ETH/USD на Pocket Option.\n\n"
-    f"ℹ️ {OTC_TEXT}\n\n"
-    "⚠️ Ни один бот не угадывает рынок всегда. Сигнал — подсказка, а не гарантия. "
-    "Перед торговлей проверьте пару через /backtest и потренируйтесь на демо-счёте."
-)
+def help_text():
+    return (
+        "👋 <b>Сигнальный бот · Bybit + Pocket Option</b>\n\n"
+        "Анализирую графики по 6 индикаторам (тренд EMA50, EMA 9/21, MACD, RSI, стохастик, Боллинджер). "
+        "Каждый голосует «вверх» или «вниз», сумма голосов — сила сигнала. "
+        f"Сигнал даётся, когда сила ≥ {MIN_SCORE} из 6.\n"
+        f"Режим сейчас: <b>{MODES[MODE]['short']}</b> (сила ≥ {MIN_SCORE}/6, ADX ≥ {ADX_MIN:.0f}). "
+        "Переключить: /mode\n\n"
+        "<b>Фильтры точности.</b> Сигнал не выдаётся, если рынок в боковике (низкий ADX) или идёт против "
+        "тренда старшего таймфрейма. В каждом сигнале есть строка «История этой пары» — как те же правила "
+        "сработали на последних свечах.\n\n"
+        "<b>Как пользоваться</b>\n"
+        "• Кнопки ниже или просто напишите пару: <code>BTCUSDT</code>, <code>EURUSD 1</code>, <code>eth 15</code>\n"
+        "• /scan — найти самые сильные сигналы сейчас\n"
+        "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
+        "• /auto — присылать сильные сигналы автоматически\n"
+        "• /mode — только сильные сигналы или обычный режим\n"
+        "• /journal — реальные результаты присланных сигналов"
+        + ("; итог каждого сигнала бот присылает сам после экспирации" if RESULT_NOTIFY else "") + "\n"
+        "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
+        "<b>Bybit</b> — вход, стоп-лосс и тейк-профиты (по ATR).\n"
+        f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES} свечи). "
+        "Крипто-сигналы подходят и для пар BTC/USD, ETH/USD на Pocket Option.\n\n"
+        f"ℹ️ {OTC_TEXT}\n\n"
+        "⚠️ Ни один бот не угадывает рынок всегда. Сигнал — подсказка, а не гарантия. "
+        "Перед торговлей проверьте пару через /backtest и потренируйтесь на демо-счёте."
+    )
+
+
+def mode_text():
+    sc_s, adx_s = mode_limits("strong")
+    sc_n, adx_n = mode_limits("normal")
+    return ("🎚 <b>Режим сигналов</b>\n"
+            f"Сейчас: <b>{MODES[MODE]['title']}</b> (сила ≥ {MIN_SCORE}/6, ADX ≥ {ADX_MIN:.0f})\n\n"
+            f"{MODES['strong']['title']}: сила ≥ {sc_s}/6 и ADX ≥ {adx_s:.0f}. Сигналов меньше, они чище.\n"
+            f"{MODES['normal']['title']}: сила ≥ {sc_n}/6 и ADX ≥ {adx_n:.0f}. Сигналов больше, слабых тоже.\n\n"
+            "Режим общий для всех, кто пользуется ботом, и сохраняется после перезапуска. "
+            "Строже режим — меньше сигналов, но точность это не гарантирует: проверяйте по /journal.")
 
 
 # ═════════════════════════ КЛАВИАТУРЫ ═════════════════════════
@@ -793,8 +860,14 @@ def main_menu():
     return {"inline_keyboard": [
         [btn("₿ Крипто · Bybit", "menu:crypto"), btn("💱 Форекс · Pocket Option", "menu:forex")],
         [btn("🔍 Скан рынка", f"scan:{DEFAULT_TF}"), btn("🔔 Авто-сигналы", "auto")],
-        [btn("ℹ️ Помощь", "help")],
+        [btn("🎚 Режим сигналов", "mode"), btn("ℹ️ Помощь", "help")],
     ]}
+
+
+def mode_keyboard():
+    rows = [[btn(("✅ " if MODE == k else "") + v["title"], f"mode:{k}")] for k, v in MODES.items()]
+    rows.append([btn("🏠 Меню", "menu:main")])
+    return {"inline_keyboard": rows}
 
 
 def pairs_keyboard(pairs):
@@ -931,18 +1004,63 @@ def save_subs():
 JOURNAL = journal.Journal(JOURNAL_FILE, get_candles) if journal else None
 
 
-def journal_add(res, kind):
-    """Записывает присланный сигнал в журнал (только настоящие сигналы, не «ждать» и не закрытый рынок)."""
+def journal_add(res, kind, chat=None):
+    """Записывает присланный сигнал в журнал (только настоящие сигналы, не «ждать» и не закрытый рынок).
+    chat — кому он ушёл: этому чату потом придёт итог."""
     if JOURNAL is None or res.get("stale") or res["dir"] == "WAIT":
         return
     try:
-        JOURNAL.add(res, kind, EXPIRY_CANDLES)
+        JOURNAL.add(res, kind, EXPIRY_CANDLES, chat=chat)
     except Exception:
         log.exception("Не удалось записать сигнал в журнал")
 
 
+RESULT_ICON = {"win": "✅", "loss": "❌", "tie": "➖"}
+RESULT_WORD = {"win": "выигрыш", "loss": "проигрыш", "tie": "ничья"}
+RESULT_MAX_LINES = 15     # в одном сообщении с итогами; остальные отправятся следующим
+
+
+def format_results(entries, tally):
+    """Сообщение с итогами сигналов для одного чата. entries — проверенные записи журнала, tally — (победы, проигрыши, ничьи)."""
+    lines = ["📍 <b>Итоги сигналов</b>"]
+    for e in entries:
+        when = datetime.fromtimestamp(e["sent_at"], TZ).strftime("%H:%M")
+        lines.append(f"{RESULT_ICON[e['result']]} {e['symbol']} {TF_LABEL.get(e['tf'], e['tf'])} · "
+                     f"{'вверх' if e['dir'] == 'BUY' else 'вниз'} {e['score']}/6 · сигнал в {when}: "
+                     f"<b>{RESULT_WORD[e['result']]}</b> ({fmt_price(e['entry'])} → {fmt_price(e['exit'])})")
+    w, l, t = tally
+    lines += ["", f"За всё время проверено: {w}✅ {l}❌" + (f" {t}➖" if t else "") + " — подробнее /journal"]
+    return "\n".join(lines)
+
+
+def notify_results():
+    """Присылает чатам итоги сигналов, которые они получили и которые журнал уже проверил. Итоги одного чата идут одним
+    сообщением. Если отправить не удалось (нет связи), повторит в следующую минуту; заблокировавшего бота пропускает."""
+    if not RESULT_NOTIFY:
+        return 0
+    by_chat = {}
+    for chat, e in JOURNAL.pending_notifications():
+        by_chat.setdefault(chat, []).append(e)
+    if not by_chat:
+        return 0
+    done = [e for e in JOURNAL.snapshot() if e["result"] in ("win", "loss", "tie")]
+    tally = _tally(done)
+    sent = 0
+    for chat, items in by_chat.items():
+        items.sort(key=lambda e: e["sent_at"])
+        for i in range(0, len(items), RESULT_MAX_LINES):
+            part = items[i:i + RESULT_MAX_LINES]
+            res = send(chat, format_results(part, tally))
+            if res.get("ok") or res.get("error_code") in (400, 403):   # 400/403: чата нет или бот заблокирован — не повторяем
+                JOURNAL.mark_notified([(chat, e["id"]) for e in part])
+                sent += bool(res.get("ok"))
+            else:
+                break
+    return sent
+
+
 def journal_loop():
-    """Раз в минуту проверяет сигналы, у которых прошла экспирация, и записывает результат."""
+    """Раз в минуту проверяет сигналы, у которых прошла экспирация, записывает результат и присылает итоги в чат."""
     while True:
         try:
             n = JOURNAL.settle()
@@ -950,6 +1068,12 @@ def journal_loop():
                 log.info("Журнал: проверено результатов: %d", n)
         except Exception:
             log.exception("Ошибка проверки журнала")
+        try:
+            k = notify_results()
+            if k:
+                log.info("Итоги сигналов отправлены: сообщений %d", k)
+        except Exception:
+            log.exception("Ошибка отправки итогов")
         time.sleep(60)
 
 
@@ -1022,7 +1146,7 @@ def auto_cycle(sent_state, subs):
             if res.get("ok"):
                 state[r["symbol"]] = d   # запоминаем только доставленный сигнал: при сбое сети повторим в след. цикле
                 st["sent"] += 1
-                journal_add(r, "auto")
+                journal_add(r, "auto", chat)
     return st
 
 
@@ -1055,6 +1179,7 @@ def format_status(chat_id):
     on = chat_id in SUBS
     lines = [f"ℹ️ <b>Состояние бота</b>",
              f"Авто-сигналы: {'🔔 включены' if on else '🔕 выключены — включить: /auto'}",
+             f"Режим сигналов: {MODES[MODE]['title']} (сменить: /mode)",
              f"Фильтры: ADX ≥ {ADX_MIN:.0f}" + (" · старший таймфрейм" if MTF_FILTER else "")
              + f" · сила ≥ {MIN_SCORE}/6 · таймфрейм {TF_LABEL[AUTO_TF]}"]
     st = LAST_CYCLE
@@ -1162,7 +1287,7 @@ def do_signal(chat_id, symbol, source, tf):
         return
     out = send_signal(chat_id, res, signal_keyboard(symbol, tf))
     if out.get("ok"):
-        journal_add(res, "manual")
+        journal_add(res, "manual", chat_id)
 
 
 def do_backtest(chat_id, symbol, source, tf):
@@ -1190,6 +1315,16 @@ def do_auto(chat_id):
                       + "\nПочему нет сигналов: /status. Выключить: /auto")
     else:
         send(chat_id, "🔕 Авто-сигналы выключены. Включить снова: /auto")
+
+
+def do_mode(chat_id, name=None):
+    """Показывает режим сигналов; если передано имя другого режима — сначала переключает на него."""
+    if name in MODES and name != MODE:
+        set_mode(name)
+        log.info("Режим сигналов: %s (сила ≥ %d, ADX ≥ %.0f), сменил чат %s", name, MIN_SCORE, ADX_MIN, chat_id)
+        send(chat_id, f"✅ Режим переключён: <b>{MODES[name]['title']}</b>.\n\n" + mode_text(), mode_keyboard())
+    else:
+        send(chat_id, mode_text(), mode_keyboard())
 
 
 def symbol_and_tf(chat_id, args, usage):
@@ -1223,7 +1358,9 @@ def handle_text(chat_id, text):
     cmd, args = parts[0].lower().split("@")[0], parts[1:]
 
     if cmd in ("/start", "/menu", "/help"):
-        send(chat_id, HELP_TEXT, main_menu())
+        send(chat_id, help_text(), main_menu())
+    elif cmd == "/mode":
+        do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/pairs":
         send(chat_id, "<b>Крипто (Bybit, круглосуточно):</b>\n" + ", ".join(CRYPTO_PAIRS)
              + "\n\n<b>Форекс (Pocket Option, по будням):</b>\n" + ", ".join(FOREX_PAIRS)
@@ -1263,7 +1400,9 @@ def handle_callback(chat_id, data):
                 "Сигналов не будет, но работает проверка на истории.") if forex_weekend() else ""
         send(chat_id, f"💱 <b>Форекс · Pocket Option</b>\nВыберите пару:{note}", pairs_keyboard(FOREX_PAIRS))
     elif kind == "menu":
-        send(chat_id, HELP_TEXT, main_menu())
+        send(chat_id, help_text(), main_menu())
+    elif kind == "mode":
+        do_mode(chat_id, rest if rest in MODES else None)
     elif kind in ("sig", "bt"):
         symbol, _, tf = rest.partition(":")
         symbol, source = resolve_symbol(symbol)
@@ -1274,7 +1413,7 @@ def handle_callback(chat_id, data):
     elif kind == "auto":
         do_auto(chat_id)
     elif kind == "help":
-        send(chat_id, HELP_TEXT, main_menu())
+        send(chat_id, help_text(), main_menu())
 
 
 def handle_update(upd):
@@ -1357,6 +1496,7 @@ def main():
         {"command": "signal", "description": "Сигнал по паре: /signal BTCUSDT 5"},
         {"command": "backtest", "description": "Проверка на истории: /backtest EURUSD 1"},
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
+        {"command": "mode", "description": "Режим: только сильные сигналы или обычный"},
         {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},
         {"command": "journal", "description": "Журнал: реальные результаты сигналов"},
         {"command": "pairs", "description": "Список пар"},

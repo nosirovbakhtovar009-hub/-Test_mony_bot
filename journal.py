@@ -15,6 +15,7 @@ log = logging.getLogger("journal")
 MAX_ENTRIES = 5000        # старые проверенные записи удаляются, когда журнал разрастается
 MARGIN = 20               # секунд после закрытия свечи выхода, прежде чем проверять результат
 GIVE_UP = 24 * 3600       # если выходной свечи нет сутки после срока (выходные и т.п.) — запись «не проверена»
+NOTIFY_MAX_AGE = 6 * 3600  # итог, не доставленный за 6 часов после проверки, уже не отправляем
 
 
 class Journal:
@@ -52,8 +53,9 @@ class Journal:
         with self.lock:
             return [dict(e) for e in self.entries]
 
-    def add(self, res, kind, exp, now=None):
-        """Записывает сигнал из результата analyze(). Повторная запись той же свечи и направления игнорируется.
+    def add(self, res, kind, exp, now=None, chat=None):
+        """Записывает сигнал из результата analyze(). Повторная запись той же свечи и направления в журнал не
+        попадает, но чат, которому сигнал ушёл, запоминается (чтобы потом прислать ему итог).
         kind — «auto» или «manual», exp — экспирация в свечах. Возвращает True, если запись добавлена."""
         cd = res["cd"]
         now = int(now if now is not None else time.time())
@@ -63,10 +65,15 @@ class Journal:
             "id": key, "symbol": res["symbol"], "source": res["source"], "tf": res["tf"], "dir": res["dir"],
             "score": abs(res["ev"]["score"]), "entry": cd["c"][-1], "bar_t": bar_t, "exp": exp,
             "sent_at": now, "delay": max(0, now - int(res.get("closed_at") or now)), "kind": kind,
-            "result": None, "exit": None,
+            "result": None, "exit": None, "chats": [chat] if chat is not None else [], "notified": [],
         }
         with self.lock:
             if key in self.keys:
+                if chat is not None:
+                    old = next((e for e in self.entries if e["id"] == key), None)
+                    if old is not None and chat not in old.setdefault("chats", []):
+                        old["chats"].append(chat)
+                        self._save()
                 return False
             self.entries.append(entry)
             self.keys.add(key)
@@ -114,8 +121,36 @@ class Journal:
                         e["result"] = "void"   # свечи выхода нет (перерыв торгов или запись старше окна данных)
                     else:
                         continue
+                    e["settled_at"] = int(now)
                     changed += 1
         if changed:
             with self.lock:
                 self._save()
         return changed
+
+    def pending_notifications(self, now=None, max_age=NOTIFY_MAX_AGE):
+        """Итоги, о которых чатам ещё не сообщили: список пар (chat_id, запись). Только выигрыш, проигрыш и ничья,
+        проверенные не раньше `max_age` секунд назад; записи прежних версий (без чатов) пропускаются."""
+        now = now if now is not None else time.time()
+        out = []
+        with self.lock:
+            for e in self.entries:
+                if e["result"] not in ("win", "loss", "tie") or now - e.get("settled_at", 0) > max_age:
+                    continue
+                for chat in e.get("chats", []):
+                    if chat not in e.get("notified", []):
+                        out.append((chat, dict(e)))
+        return out
+
+    def mark_notified(self, pairs):
+        """Отмечает, что чату (chat_id, id записи) итог уже отправлен или отправлять его не нужно."""
+        with self.lock:
+            by_id = {e["id"]: e for e in self.entries}
+            changed = False
+            for chat, entry_id in pairs:
+                e = by_id.get(entry_id)
+                if e is not None and chat not in e.setdefault("notified", []):
+                    e["notified"].append(chat)
+                    changed = True
+            if changed:
+                self._save()

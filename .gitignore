@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 journal.json
 journal.json.tmp
+settings.json
+settings.json.tmp
