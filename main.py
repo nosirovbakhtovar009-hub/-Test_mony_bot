@@ -37,6 +37,11 @@ try:
 except ImportError:
     journal = None        # без journal.py бот работает как раньше, просто без журнала
 
+try:
+    import trader         # автоторговля на Bybit (файл trader.py рядом с main.py)
+except ImportError:
+    trader = None         # без trader.py бот работает как раньше, просто без автоторговли
+
 
 # ═════════════════════════ НАСТРОЙКИ ═════════════════════════
 
@@ -84,6 +89,10 @@ RESULT_NOTIFY = env_num("RESULT_NOTIFY", 1)             # 1 — присылат
 CHART = env_num("CHART", 1)                             # 1 — присылать к сигналу картинку-график, 0 — только текст
 AUTO_REQUIRE_EDGE = env_num("AUTO_REQUIRE_EDGE", 1)     # 1 — не присылать авто-сигналы по парам, где история в минусе
 MIN_TRADES = 30                                         # меньше сделок на истории — вывод о точности не делаем
+OWNER_ID = env_num("OWNER_ID", 0)                       # Telegram ID владельца: только он управляет автоторговлей (узнать: /myid)
+BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()  # ключ и секрет Bybit для автоторговли — только в .env, не в чат
+BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
+BYBIT_TESTNET = env_num("BYBIT_TESTNET", 0)             # 1 — тестовая сеть Bybit (виртуальные деньги)
 
 CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "TONUSDT", "LTCUSDT"]
 FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD"]
@@ -107,6 +116,7 @@ CACHE_SEC = 20
 SUBSCRIBERS_FILE = os.path.join(BASE_DIR, "subscribers.json")
 JOURNAL_FILE = os.path.join(BASE_DIR, "journal.json")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+TRADER_FILE = os.path.join(BASE_DIR, "trader.json")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) SignalBot/1.0"}
 TZ = timezone(timedelta(hours=TZ_OFFSET))
@@ -827,6 +837,7 @@ def help_text():
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — только сильные сигналы или обычный режим\n"
+        "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
         "• /journal — реальные результаты присланных сигналов"
         + ("; итог каждого сигнала бот присылает сам после экспирации" if RESULT_NOTIFY else "") + "\n"
         "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
@@ -860,6 +871,7 @@ def main_menu():
     return {"inline_keyboard": [
         [btn("₿ Крипто · Bybit", "menu:crypto"), btn("💱 Форекс · Pocket Option", "menu:forex")],
         [btn("🔍 Скан рынка", f"scan:{DEFAULT_TF}"), btn("🔔 Авто-сигналы", "auto")],
+        [btn("🤖 Автоторговля", "trade"), btn("🔗 Подключение рынков", "link")],
         [btn("🎚 Режим сигналов", "mode"), btn("ℹ️ Помощь", "help")],
     ]}
 
@@ -1003,6 +1015,14 @@ def save_subs():
 
 JOURNAL = journal.Journal(JOURNAL_FILE, get_candles) if journal else None
 
+TRADER = None
+if trader is not None:
+    TRADER = trader.Trader(
+        TRADER_FILE, BYBIT_API_KEY, BYBIT_API_SECRET, bool(BYBIT_TESTNET), tz=TZ,
+        defaults={"amount": env_num("TRADE_AMOUNT", 10, float), "leverage": env_num("TRADE_LEVERAGE", 1),
+                  "max_positions": env_num("TRADE_MAX_POSITIONS", 3),
+                  "daily_loss": env_num("TRADE_DAILY_LOSS", 20, float), "tp": env_num("TRADE_TP", 2)})
+
 
 def journal_add(res, kind, chat=None):
     """Записывает присланный сигнал в журнал (только настоящие сигналы, не «ждать» и не закрытый рынок).
@@ -1122,6 +1142,8 @@ def auto_cycle(sent_state, subs):
           "live": sum(1 for r in results if r["dir"] != "WAIT"),        # после фильтров
           "sent": 0, "repeat": 0, "skipped_edge": 0,
           "error_text": "; ".join(sorted({r["error"] for r in errors}))[:300]}
+    if TRADER is not None and TRADER.enabled and results:
+        threading.Thread(target=run_trading, args=(results,), daemon=True).start()
     for chat in subs:
         state = sent_state.setdefault(chat, {})
         for r in results:
@@ -1156,7 +1178,7 @@ def auto_loop():
         try:
             with _subs_lock:
                 subs = list(SUBS)
-            if subs:
+            if subs or (TRADER is not None and TRADER.enabled):   # торговля идёт и без подписчиков на авто-сигналы
                 st = auto_cycle(sent_state, subs)
                 LAST_CYCLE.clear()
                 LAST_CYCLE.update(st)
@@ -1276,6 +1298,466 @@ def format_journal():
     return "\n".join(lines)
 
 
+# ═════════════════════════ АВТОТОРГОВЛЯ ═════════════════════════
+
+TRADE_CHOICES = {   # ключ кнопки → (настройка, варианты, заголовок, пояснение)
+    "amt": ("amount", (10, 25, 50, 100, 250), "💵 Сумма сделки (маржа), USDT",
+            "Сколько своих USDT бот вкладывает в одну сделку. У биржи есть минимальный объём ордера: у BTC и ETH он "
+            "крупный, и при маленькой сумме бот пропустит эти пары и напишет, сколько нужно."),
+    "lev": ("leverage", (1, 2, 3, 5, 10), "⚙️ Плечо",
+            "Плечо умножает размер позиции, а с ним и прибыль, и убыток. ×1 — без плеча."),
+    "max": ("max_positions", (1, 2, 3, 5, 10), "📊 Максимум открытых позиций",
+            "Когда открыто столько сделок, новые сигналы пропускаются."),
+    "loss": ("daily_loss", (10, 20, 50, 100, 200), "🛡 Дневной лимит убытка, USDT",
+             "Если убыток за сегодня (по всему аккаунту Bybit) дошёл до этой суммы, автоторговля сама выключается."),
+    "tp": ("tp", (1, 2), "🎯 Тейк-профит",
+           "Тейк 1: прибыль 1.5 ATR при риске 1.5 ATR, срабатывает чаще. "
+           "Тейк 2: прибыль 3 ATR при том же риске, срабатывает реже, но выигрыш вдвое больше риска."),
+}
+TRADE_ICON = {"open": "🟢", "closed": "🏁", "skipped": "⏭", "error": "⚠️", "unknown": "❓", "sending": "⏳"}
+_trade_lock = threading.Lock()
+
+
+def _num(x, default=0.0):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return default
+
+
+def trade_gate(chat_id):
+    """Автоторговлей управляет только владелец бота и только в личной переписке. Остальным — понятный отказ."""
+    if TRADER is None:
+        send(chat_id, "⚠️ Модуль автоторговли не найден: положите файл trader.py рядом с main.py.", main_menu())
+        return False
+    if chat_id < 0:
+        send(chat_id, "🔒 Автоторговля управляется только в личной переписке с ботом.")
+        return False
+    if not OWNER_ID:
+        send(chat_id, "🔒 Автоторговля выключена, пока не задан владелец бота.\n"
+                      f"Ваш Telegram ID: <code>{chat_id}</code>. Если вы владелец, допишите в файл .env строку "
+                      f"<code>OWNER_ID={chat_id}</code> и перезапустите бота. Как подключить Bybit: /link", main_menu())
+        return False
+    if chat_id != OWNER_ID:
+        send(chat_id, "🔒 Автоторговля доступна только владельцу бота.", main_menu())
+        return False
+    return True
+
+
+def notify_owner(text, keyboard=None):
+    if OWNER_ID:
+        send(OWNER_ID, text, keyboard)
+
+
+def trade_line(t):
+    """Одна строка в списке последних сигналов, по которым бот торговал или не торговал."""
+    when = datetime.fromtimestamp(t.get("at", 0), TZ).strftime("%d.%m %H:%M")
+    side = "LONG" if t.get("dir") == "BUY" else "SHORT"
+    st = t.get("status")
+    if st == "open":
+        what = "сделка открыта"
+    elif st == "closed":
+        pnl = t.get("pnl")
+        what = ("закрыта, результат не получен" if pnl is None
+                else f"закрыта: {'✅' if pnl > 0 else '❌' if pnl < 0 else '➖'} {pnl:+.2f} USDT")
+    else:
+        what = {"skipped": "пропущено", "error": "ошибка", "unknown": "неясно", "sending": "отправляется"}.get(st, str(st))
+        if t.get("reason"):
+            what += ": " + escape(str(t["reason"])[:90])
+    return f"{TRADE_ICON.get(st, '•')} {when} {escape(str(t.get('symbol', '')))} {side} — {what}"
+
+
+def today_line():
+    """Результат за сегодня по аккаунту Bybit (запрос к бирже; при сбое — причина)."""
+    try:
+        return f"📅 Закрыто сегодня по аккаунту: <b>{TRADER.today_pnl():+.2f} USDT</b>"
+    except trader.TradeError as e:
+        return f"📅 Результат за сегодня получить не удалось: {escape(str(e))}"
+
+
+def trade_text():
+    s = TRADER.settings
+    on = TRADER.enabled
+    lines = ["🤖 <b>Автоторговля · Bybit</b>",
+             "Статус: " + ("✅ <b>ВКЛЮЧЕНА</b>" if on else "⏸ выключена"),
+             "Счёт: " + ("🧪 тестовая сеть (виртуальные деньги)" if TRADER.testnet else "💰 реальный"), ""]
+    if not TRADER.configured:
+        lines += ["⚠️ Ключи Bybit не заданы. Как подключить: /link", ""]
+    lines += [
+        f"💵 Сумма сделки (маржа): <b>{s['amount']:g} USDT</b>",
+        f"⚙️ Плечо: <b>×{s['leverage']}</b>, размер позиции ≈ {s['amount'] * s['leverage']:g} USDT",
+        f"📊 Максимум открытых позиций: <b>{s['max_positions']}</b>",
+        f"🛡 Дневной лимит убытка: <b>{s['daily_loss']:g} USDT</b> (потом автоторговля сама выключится)",
+        f"🎯 Тейк-профит: <b>тейк {s['tp']}</b> ({trader.TP_ATR[s['tp']]:g} ATR), стоп-лосс {trader.SL_ATR:g} ATR",
+        "",
+        f"Торгует только по свежим авто-сигналам Bybit в текущем режиме ({MODES[MODE]['short']}: сила ≥ {MIN_SCORE}/6, "
+        f"ADX ≥ {ADX_MIN:.0f}), пропуская пары, где история в минусе. Работает независимо от /auto. "
+        "Стоп-лосс и тейк-профит стоят на бирже и сработают, даже если бот или телефон выключены.",
+    ]
+    if TRADER.configured:
+        lines += ["", today_line()]
+    recent = TRADER.recent(5)
+    if recent:
+        lines += ["", "<b>Последние сигналы для торговли</b>"] + [trade_line(t) for t in recent]
+    lines += ["", "<i>Это реальные деньги. Бот не гарантирует прибыль: сколько сигналов выигрывает, "
+                  "пока неизвестно, смотрите /journal.</i>"]
+    return "\n".join(lines)
+
+
+def trade_keyboard():
+    first = btn("⏹ Выключить", "trade:off") if TRADER.enabled else btn("▶️ Включить", "trade:on")
+    return {"inline_keyboard": [
+        [first],
+        [btn("💵 Сумма", "trade:set:amt"), btn("⚙️ Плечо", "trade:set:lev"), btn("📊 Позиций", "trade:set:max")],
+        [btn("🛡 Лимит убытка", "trade:set:loss"), btn("🎯 Тейк", "trade:set:tp")],
+        [btn("📋 Открытые позиции", "trade:pos"), btn("🔄 Обновить", "trade")],
+        [btn("🔗 Подключение рынков", "link"), btn("🏠 Меню", "menu:main")],
+    ]}
+
+
+def choice_label(key, v):
+    return {"lev": f"×{v}", "tp": f"Тейк {v}"}.get(key, f"{v:g}" if isinstance(v, float) else str(v))
+
+
+def choice_text(key):
+    name, _, title, hint = TRADE_CHOICES[key]
+    cur = TRADER.settings[name]
+    return (f"{title}\nСейчас: <b>{choice_label(key, cur)}</b>\n\n{hint}\n\n"
+            f"Своё значение: <code>/trade {key} 15</code>")
+
+
+def choice_keyboard(key):
+    name, options, _, _ = TRADE_CHOICES[key]
+    cur = TRADER.settings[name]
+    row = [btn(("✅ " if cur == v else "") + choice_label(key, v), f"trade:set:{key}:{v}") for v in options]
+    return {"inline_keyboard": [row, [btn("⬅️ Назад", "trade"), btn("🏠 Меню", "menu:main")]]}
+
+
+def confirm_text():
+    s = TRADER.settings
+    where = "на <b>ТЕСТОВОЙ сети</b> Bybit (виртуальные деньги)" if TRADER.testnet else "на <b>РЕАЛЬНОМ</b> счёте Bybit"
+    return (f"⚠️ <b>Включить автоторговлю?</b>\n\nБот сам будет открывать сделки {where} по авто-сигналам:\n"
+            f"• {s['amount']:g} USDT × плечо {s['leverage']} на сделку, до {s['max_positions']} позиций одновременно\n"
+            f"• стоп-лосс {trader.SL_ATR:g} ATR и тейк-профит {trader.TP_ATR[s['tp']]:g} ATR ставятся на бирже вместе с ордером\n"
+            f"• при убытке {s['daily_loss']:g} USDT за день автоторговля выключится сама\n\n"
+            "Доля выигрышных сигналов пока не доказана (журнал /journal ещё копит статистику). "
+            "Вы можете потерять вложенные деньги.\n"
+            "Выключить можно в любой момент; уже открытые позиции останутся со своими стоп-лоссом и тейк-профитом.")
+
+
+def confirm_keyboard():
+    return {"inline_keyboard": [[btn("✅ Да, включить", "trade:on_yes")], [btn("Отмена", "trade")]]}
+
+
+def format_positions(rows):
+    if not rows:
+        return "📋 <b>Открытые позиции</b>\nСейчас нет."
+    lines = ["📋 <b>Открытые позиции</b>"]
+    for p in rows:
+        long = p.get("side") == "Buy"
+        pnl = _num(p.get("unrealisedPnl"))
+        sl, tp = _num(p.get("stopLoss")), _num(p.get("takeProfit"))
+        lines.append(f"{'🟢 LONG' if long else '🔴 SHORT'} <b>{escape(str(p.get('symbol', '')))}</b> · объём {escape(str(p.get('size')))}"
+                     f" · ×{escape(str(p.get('leverage', '?')))}")
+        lines.append(f"   вход {fmt_price(_num(p.get('avgPrice')))} → сейчас {fmt_price(_num(p.get('markPrice')))} · "
+                     f"{pnl:+.2f} USDT · 🛑 {fmt_price(sl) if sl else '—'} · 🎯 {fmt_price(tp) if tp else '—'}")
+    lines += ["", "Позиции закрываются по стоп-лоссу или тейк-профиту на бирже. Вручную закрыть можно в приложении Bybit."]
+    return "\n".join(lines)
+
+
+def format_trade_opened(rec):
+    buy = rec["dir"] == "BUY"
+    return (f"🤖 <b>Сделка открыта</b>\n{'🟢 LONG' if buy else '🔴 SHORT'} <b>{escape(rec['symbol'])}</b> · "
+            f"{TF_LABEL.get(rec['tf'], rec['tf'])} · сила {rec['score']}/6\n"
+            f"Вход по рынку ≈ {fmt_price(rec['entry'])} · объём {rec['qty']} "
+            f"({rec['amount']:g} USDT × плечо {rec['leverage']})\n"
+            f"🛑 Стоп-лосс: {rec['sl']}\n🎯 Тейк-профит: {rec['tp']}\n"
+            "Стоп-лосс и тейк-профит уже стоят на бирже.")
+
+
+def format_trade_closed(rec):
+    buy = rec["dir"] == "BUY"
+    head = f"{'🟢 LONG' if buy else '🔴 SHORT'} <b>{escape(rec['symbol'])}</b>"
+    pnl = rec.get("pnl")
+    if pnl is None:
+        return f"🏁 <b>Сделка закрыта</b>\n{head}\nРезультат получить не удалось, смотрите в приложении Bybit."
+    icon, word = ("✅", "прибыль") if pnl > 0 else ("❌", "убыток") if pnl < 0 else ("➖", "ноль")
+    out = f" → {fmt_price(rec['exit'])}" if rec.get("exit") else ""
+    return (f"{icon} <b>Сделка закрыта: {word} {pnl:+.2f} USDT</b>\n{head} · вход ≈ {fmt_price(rec['entry'])}{out}\n"
+            "Результат по данным Bybit (комиссии могут быть учтены не полностью).")
+
+
+def key_report(info):
+    """Текст проверки подключения Bybit для кнопки «Проверить»."""
+    lines = ["🔌 <b>Проверка Bybit</b>",
+             "Счёт: " + ("🧪 тестовая сеть" if info["testnet"] else "💰 реальный")]
+    if not info["configured"]:
+        return "\n".join(lines + ["❌ Ключи не заданы: допишите BYBIT_API_KEY и BYBIT_API_SECRET в .env и перезапустите бота."])
+    if info.get("error"):
+        return "\n".join(lines + [f"❌ Не получилось: {escape(info['error'])}"])
+    k = info["key"]
+    lines.append("✅ Связь с биржей есть, ключ принят")
+    if k["read_only"]:
+        lines.append("❌ Ключ только для чтения: торговать им нельзя. Создайте ключ с правом на ордера.")
+    elif k["can_trade"] is False:
+        lines.append("❌ У ключа нет права «Контракты: ордера и позиции».")
+    elif k["can_trade"]:
+        lines.append("✅ Право торговли контрактами есть")
+    else:
+        lines.append("❔ Права торговли определить не удалось")
+    if k["can_withdraw"]:
+        lines.append("⚠️ <b>У ключа включён вывод средств.</b> Создайте новый ключ без этого права: "
+                     "если файл .env попадёт в чужие руки, деньги можно будет вывести.")
+    elif k["can_withdraw"] is False:
+        lines.append("✅ В ответе Bybit права вывода средств нет (на всякий случай проверьте и в настройках ключа на сайте Bybit)")
+    lines.append("🔒 Привязка к IP: " + ("нет (любой адрес)" if k["ips"] in ("", "*") else escape(k["ips"])))
+    if k["expires"]:
+        lines.append(f"⏳ Ключ действует до: {escape(str(k['expires']))}")
+    lines.append(f"💰 Баланс USDT: капитал {info['equity']:.2f}, свободно {info['available']:.2f}")
+    return "\n".join(lines)
+
+
+def link_text(chat_id):
+    key_ok = TRADER is not None and TRADER.configured
+    if not OWNER_ID:
+        owner = f"❌ не задан. Допишите в .env строку <code>OWNER_ID={chat_id}</code> (это ваш ID)"
+    elif chat_id == OWNER_ID:
+        owner = "✅ задан, это вы"
+    else:
+        owner = "✅ задан"
+    return (
+        "🔗 <b>Подключение рынков</b>\n\n"
+        "<b>Bybit</b> — сигналы и автоторговля\n"
+        f"Ключ API: {'✅ найден в .env' if key_ok else '❌ не задан'}\n"
+        f"Счёт: {'🧪 тестовая сеть (BYBIT_TESTNET=1)' if BYBIT_TESTNET else '💰 реальный'}\n"
+        f"Владелец бота: {owner}\n\n"
+        "<b>Pocket Option</b> — только сигналы\n"
+        "У Pocket Option нет официального API для торговли, поэтому бот там сделок не открывает: "
+        "сигнал приходит в чат, сделку вы открываете сами.\n\n"
+        "<b>Как подключить Bybit</b>\n"
+        "1. Bybit → профиль → API → создать ключ (системный).\n"
+        "2. Права: только «Контракты: ордера и позиции». <b>Вывод средств не включайте.</b>\n"
+        "3. В Termux откройте файл: <code>nano ~/bot/.env</code> и допишите строки:\n"
+        "<code>BYBIT_API_KEY=ваш_ключ\nBYBIT_API_SECRET=ваш_секрет\nOWNER_ID=ваш_id</code>\n"
+        "4. Перезапустите бота и нажмите «Проверить подключение».\n\n"
+        "Ключи вводите только в .env, никогда не присылайте их в чат: переписка остаётся у Telegram."
+    )
+
+
+def link_keyboard():
+    return {"inline_keyboard": [
+        [btn("🔌 Проверить подключение", "link:test")],
+        [btn("🤖 Автоторговля", "trade"), btn("🏠 Меню", "menu:main")],
+    ]}
+
+
+def do_link(chat_id, test=False):
+    if TRADER is None or chat_id < 0:
+        trade_gate(chat_id)
+        return
+    if not OWNER_ID and not test:
+        send(chat_id, link_text(chat_id), link_keyboard())   # пока владелец не задан, инструкцию видят все: секретов в ней нет
+        return
+    if not trade_gate(chat_id):
+        return
+    if test:
+        typing(chat_id)
+        send(chat_id, key_report(TRADER.check_connection()), link_keyboard())
+    else:
+        send(chat_id, link_text(chat_id), link_keyboard())
+
+
+def show_trade(chat_id, note=""):
+    typing(chat_id)
+    send(chat_id, (note + "\n\n" if note else "") + trade_text(), trade_keyboard())
+
+
+def do_trade(chat_id, args=()):
+    """Панель автоторговли; /trade amt 15 — своё значение настройки."""
+    if not trade_gate(chat_id):
+        return
+    if args and args[0].lower() in TRADE_CHOICES:
+        key = args[0].lower()
+        if len(args) < 2:
+            send(chat_id, choice_text(key), choice_keyboard(key))
+            return
+        do_trade_set(chat_id, key, args[1].replace(",", "."))
+        return
+    show_trade(chat_id)
+
+
+def do_trade_set(chat_id, key, raw):
+    name = TRADE_CHOICES[key][0]
+    try:
+        value = TRADER.set(name, raw)
+    except ValueError as e:
+        send(chat_id, f"⚠️ Не подходит: {escape(str(e))}.", choice_keyboard(key))
+        return
+    log.info("Автоторговля: %s = %s (чат %s)", name, value, chat_id)
+    note = f"✅ {TRADE_CHOICES[key][2]}: <b>{choice_label(key, value)}</b>"
+    if name in ("amount", "leverage") and TRADER.settings["amount"] * TRADER.settings["leverage"] < 5:
+        note += "\n⚠️ Позиция получается меньше примерно 5 USDT: биржа может отказать в ордере."
+    show_trade(chat_id, note)
+
+
+def do_trade_callback(chat_id, rest):
+    if not trade_gate(chat_id):
+        return
+    parts = rest.split(":")
+    action = parts[0]
+    if action == "":
+        show_trade(chat_id)
+    elif action == "set" and len(parts) >= 2 and parts[1] in TRADE_CHOICES:
+        key = parts[1]
+        if len(parts) >= 3:
+            do_trade_set(chat_id, key, parts[2])
+        else:
+            send(chat_id, choice_text(key), choice_keyboard(key))
+    elif action == "off":
+        TRADER.set("enabled", False)
+        log.info("Автоторговля выключена (чат %s)", chat_id)
+        show_trade(chat_id, "⏸ Автоторговля выключена. Новых сделок не будет.")
+    elif action == "on":
+        if not TRADER.configured:
+            send(chat_id, "⚠️ Сначала подключите ключи Bybit.\n\n" + link_text(chat_id), link_keyboard())
+        else:
+            send(chat_id, confirm_text(), confirm_keyboard())
+    elif action == "on_yes":
+        typing(chat_id)
+        info = TRADER.check_connection()
+        if info.get("error") or not info.get("configured"):
+            send(chat_id, "❌ Не включаю: проверка подключения не прошла.\n\n" + key_report(info), link_keyboard())
+            return
+        k = info["key"]
+        if k["read_only"] or k["can_trade"] is False:
+            send(chat_id, "❌ Не включаю: у ключа нет права торговли.\n\n" + key_report(info), link_keyboard())
+            return
+        TRADER.set("enabled", True)
+        log.info("Автоторговля ВКЛЮЧЕНА (чат %s, %s)", chat_id, "testnet" if TRADER.testnet else "реальный счёт")
+        note = "✅ <b>Автоторговля включена.</b> Новые сделки появятся по свежим сильным сигналам."
+        if info["available"] < TRADER.settings["amount"]:
+            note += (f"\n⚠️ Свободно {info['available']:.2f} USDT, а сумма сделки {TRADER.settings['amount']:g}: "
+                     "пополните счёт, иначе сделки будут пропускаться.")
+        if k["can_withdraw"]:
+            note += "\n⚠️ У ключа включён вывод средств, лучше заменить его на ключ без этого права (/link)."
+        show_trade(chat_id, note)
+    elif action == "pos":
+        typing(chat_id)
+        try:
+            send(chat_id, format_positions(TRADER.positions()), trade_keyboard())
+        except trader.TradeError as e:
+            send(chat_id, f"⚠️ Не удалось получить позиции: {escape(str(e))}", trade_keyboard())
+
+
+def is_fresh_signal(r):
+    """Сигнал появился на последней закрытой свече, а не тянется с прошлых. Торгуем только такие: это же защищает от
+    повторных входов в один и тот же сигнал, а после перезапуска бота — от входа по уже устаревшему."""
+    c = r["cd"]["c"]
+    i = len(c) - 2
+    if i < 1:
+        return True
+    ev = evaluate(r["ind"], i)
+    if ev is None:
+        return True
+    d = direction(ev["score"])
+    return not (d == r["dir"] and check_filters(r["ind"], i, d, r["tf"])[0])
+
+
+def trade_signal(r):
+    cd = r["cd"]
+    return {"id": f"{r['symbol']}|{r['tf']}|{cd['t'][-1]}|{r['dir']}", "symbol": r["symbol"], "dir": r["dir"],
+            "tf": r["tf"], "score": abs(r["ev"]["score"]), "price": cd["last"], "atr": r["ev"]["atr"],
+            "closed_at": r["closed_at"]}
+
+
+def trade_candidates(results):
+    """Сигналы цикла, по которым можно торговать: Bybit, не закрыт рынок, история пары не в минусе, сигнал свежий."""
+    out = []
+    for r in results:
+        if r["source"] != "bybit" or r["dir"] == "WAIT" or r["stale"]:
+            continue
+        if r.get("edge", {}).get("skip") or not is_fresh_signal(r):
+            continue
+        out.append(trade_signal(r))
+    return out
+
+
+def run_trading(results):
+    """Открывает сделки по сигналам цикла и сообщает владельцу. Работает в отдельном потоке, чтобы не задерживать чаты."""
+    if TRADER is None:
+        return
+    try:
+        with _trade_lock:
+            errors = []
+            for sig in trade_candidates(results):
+                if not TRADER.enabled:
+                    break
+                try:
+                    out = TRADER.try_open(sig)
+                except Exception:
+                    log.exception("Автоторговля: сбой при открытии %s", sig["id"])
+                    errors.append(f"{sig['symbol']}: внутренняя ошибка, подробности в логе бота")
+                    continue
+                st = out["status"]
+                if st == "duplicate":
+                    continue
+                log.info("Автоторговля %s: %s%s", sig["id"], st, f" ({out['reason']})" if out.get("reason") else "")
+                if st == "opened":
+                    notify_owner(format_trade_opened(out["trade"]), trade_keyboard())
+                elif st in ("error", "unknown"):
+                    errors.append(f"{sig['symbol']}: {escape(out['reason'])}")
+                elif out.get("limit"):
+                    notify_owner("🛑 <b>Автоторговля выключена:</b> " + escape(out["reason"]), trade_keyboard())
+            if errors:
+                notify_owner("⚠️ <b>Автоторговля: сделки не открыты</b>\n" + "\n".join(errors[:8]))
+    except Exception:
+        log.exception("Ошибка автоторговли")
+
+
+def check_daily_limit():
+    """Выключает автоторговлю, если убыток за день дошёл до лимита (проверка раз в минуту, помимо проверки перед сделкой)."""
+    pnl = TRADER.today_pnl()
+    limit = TRADER.settings["daily_loss"]
+    if pnl <= -limit:
+        TRADER.set("enabled", False)
+        log.warning("Автоторговля выключена: убыток за день %.2f при лимите %.2f", pnl, limit)
+        notify_owner(f"🛑 <b>Автоторговля выключена:</b> убыток за сегодня {pnl:+.2f} USDT дошёл до лимита {limit:g}.",
+                     trade_keyboard())
+
+
+def trade_loop():
+    """Раз в минуту: сообщает о закрытых сделках, следит за дневным лимитом убытка, предупреждает о неясных ордерах."""
+    while True:
+        try:
+            for t in TRADER.pop_unreported():
+                notify_owner(f"❓ <b>Неясно, открылась ли сделка</b> {escape(t['symbol'])}: {escape(t.get('reason', ''))}. "
+                             "Проверьте позиции в приложении Bybit.")
+            if TRADER.configured:
+                for t in TRADER.sync_closed():
+                    notify_owner(format_trade_closed(t), trade_keyboard())
+                if TRADER.enabled:
+                    check_daily_limit()
+        except trader.TradeError as e:
+            log.warning("Автоторговля: %s", e)
+        except Exception:
+            log.exception("Ошибка проверки автоторговли")
+        time.sleep(60)
+
+
+def start_trading():
+    """Автоторговля при запуске бота: проверка безопасности, фоновая проверка сделок и сообщение владельцу."""
+    if TRADER is None:
+        return
+    if TRADER.settings["enabled"] and not (OWNER_ID and TRADER.configured):
+        TRADER.set("enabled", False)   # без владельца и ключей автоторговлю включённой не оставляем: выключить её было бы некому
+        log.warning("Автоторговля выключена: в .env нет OWNER_ID или ключей Bybit")
+    threading.Thread(target=trade_loop, daemon=True).start()
+    if TRADER.enabled:
+        where = "тестовая сеть" if TRADER.testnet else "реальный счёт"
+        log.info("Автоторговля ВКЛЮЧЕНА (%s)", where)
+        notify_owner(f"🤖 Бот запущен, <b>автоторговля включена</b> ({where}). Выключить: /trade", trade_keyboard())
+
+
 # ═════════════════════════ ОБРАБОТКА КОМАНД ═════════════════════════
 
 def do_signal(chat_id, symbol, source, tf):
@@ -1361,6 +1843,13 @@ def handle_text(chat_id, text):
         send(chat_id, help_text(), main_menu())
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
+    elif cmd == "/trade":
+        do_trade(chat_id, args)
+    elif cmd == "/link":
+        do_link(chat_id)
+    elif cmd == "/myid":
+        send(chat_id, f"Ваш Telegram ID: <code>{chat_id}</code>\n(в личной переписке с ботом; "
+                      "он нужен для строки OWNER_ID в файле .env)")
     elif cmd == "/pairs":
         send(chat_id, "<b>Крипто (Bybit, круглосуточно):</b>\n" + ", ".join(CRYPTO_PAIRS)
              + "\n\n<b>Форекс (Pocket Option, по будням):</b>\n" + ", ".join(FOREX_PAIRS)
@@ -1403,6 +1892,10 @@ def handle_callback(chat_id, data):
         send(chat_id, help_text(), main_menu())
     elif kind == "mode":
         do_mode(chat_id, rest if rest in MODES else None)
+    elif kind == "trade":
+        do_trade_callback(chat_id, rest)
+    elif kind == "link":
+        do_link(chat_id, test=rest == "test")
     elif kind in ("sig", "bt"):
         symbol, _, tf = rest.partition(":")
         symbol, source = resolve_symbol(symbol)
@@ -1497,6 +1990,9 @@ def main():
         {"command": "backtest", "description": "Проверка на истории: /backtest EURUSD 1"},
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
         {"command": "mode", "description": "Режим: только сильные сигналы или обычный"},
+        {"command": "trade", "description": "Автоторговля на Bybit (для владельца)"},
+        {"command": "link", "description": "Подключение рынков и ключей"},
+        {"command": "myid", "description": "Узнать свой Telegram ID"},
         {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},
         {"command": "journal", "description": "Журнал: реальные результаты сигналов"},
         {"command": "pairs", "description": "Список пар"},
@@ -1504,6 +2000,7 @@ def main():
     threading.Thread(target=auto_loop, daemon=True).start()
     if JOURNAL is not None:
         threading.Thread(target=journal_loop, daemon=True).start()
+    start_trading()
     log.info("Бот @%s запущен. Откройте его в Telegram и нажмите /start. Остановить: Ctrl+C", username)
 
     pool = ThreadPoolExecutor(max_workers=8)
