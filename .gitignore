@@ -11,3 +11,7 @@ settings.json
 settings.json.tmp
 trader.json
 trader.json.tmp
+paper.json
+paper.json.tmp
+paper_trades.json
+paper_trades.json.tmp

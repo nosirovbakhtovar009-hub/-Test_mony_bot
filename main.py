@@ -42,6 +42,11 @@ try:
 except ImportError:
     trader = None         # без trader.py бот работает как раньше, просто без автоторговли
 
+try:
+    import paper          # виртуальный демо-счёт Pocket Option (файл paper.py рядом с main.py, нужен ещё journal.py)
+except ImportError:
+    paper = None          # без paper.py бот работает как раньше, просто без демо-счёта
+
 
 # ═════════════════════════ НАСТРОЙКИ ═════════════════════════
 
@@ -93,6 +98,8 @@ OWNER_ID = env_num("OWNER_ID", 0)                       # Telegram ID владе
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()  # ключ и секрет Bybit для автоторговли — только в .env, не в чат
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
 BYBIT_TESTNET = env_num("BYBIT_TESTNET", 0)             # 1 — тестовая сеть Bybit (виртуальные деньги)
+PAPER_START = env_num("PAPER_START", 1000, float)       # виртуальный демо-счёт: стартовый баланс, $
+PAPER_STAKE = env_num("PAPER_STAKE", 10, float)         # виртуальный демо-счёт: ставка на сигнал, $
 
 CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "TONUSDT", "LTCUSDT"]
 FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD"]
@@ -117,6 +124,8 @@ SUBSCRIBERS_FILE = os.path.join(BASE_DIR, "subscribers.json")
 JOURNAL_FILE = os.path.join(BASE_DIR, "journal.json")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 TRADER_FILE = os.path.join(BASE_DIR, "trader.json")
+PAPER_FILE = os.path.join(BASE_DIR, "paper.json")
+PAPER_TRADES_FILE = os.path.join(BASE_DIR, "paper_trades.json")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) SignalBot/1.0"}
 TZ = timezone(timedelta(hours=TZ_OFFSET))
@@ -838,6 +847,7 @@ def help_text():
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — только сильные сигналы или обычный режим\n"
         "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
+        "• /demo — виртуальный демо-счёт Pocket Option: бот сам «ставит» по сигналам и считает баланс\n"
         "• /journal — реальные результаты присланных сигналов"
         + ("; итог каждого сигнала бот присылает сам после экспирации" if RESULT_NOTIFY else "") + "\n"
         "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
@@ -872,6 +882,7 @@ def main_menu():
         [btn("₿ Крипто · Bybit", "menu:crypto"), btn("💱 Форекс · Pocket Option", "menu:forex")],
         [btn("🔍 Скан рынка", f"scan:{DEFAULT_TF}"), btn("🔔 Авто-сигналы", "auto")],
         [btn("🤖 Автоторговля", "trade"), btn("🔗 Подключение рынков", "link")],
+        [btn("🎮 Демо-счёт Pocket Option", "paper")],
         [btn("🎚 Режим сигналов", "mode"), btn("ℹ️ Помощь", "help")],
     ]}
 
@@ -1015,6 +1026,11 @@ def save_subs():
 
 JOURNAL = journal.Journal(JOURNAL_FILE, get_candles) if journal else None
 
+PAPER = None
+if paper is not None and journal is not None:
+    PAPER = paper.PaperAccount(PAPER_FILE, PAPER_TRADES_FILE, get_candles, EXPIRY_CANDLES, PAYOUT,
+                               defaults={"stake": PAPER_STAKE, "start": PAPER_START})
+
 TRADER = None
 if trader is not None:
     TRADER = trader.Trader(
@@ -1094,6 +1110,14 @@ def journal_loop():
                 log.info("Итоги сигналов отправлены: сообщений %d", k)
         except Exception:
             log.exception("Ошибка отправки итогов")
+        if PAPER is not None:
+            try:
+                PAPER.settle()
+                k = notify_paper()
+                if k:
+                    log.info("Итоги демо-ставок отправлены: сообщений %d", k)
+            except Exception:
+                log.exception("Ошибка демо-счёта")
         time.sleep(60)
 
 
@@ -1144,6 +1168,11 @@ def auto_cycle(sent_state, subs):
           "error_text": "; ".join(sorted({r["error"] for r in errors}))[:300]}
     if TRADER is not None and TRADER.enabled and results:
         threading.Thread(target=run_trading, args=(results,), daemon=True).start()
+    if PAPER is not None and PAPER.enabled and results:
+        try:
+            run_paper(results)
+        except Exception:
+            log.exception("Ошибка демо-счёта")
     for chat in subs:
         state = sent_state.setdefault(chat, {})
         for r in results:
@@ -1178,7 +1207,7 @@ def auto_loop():
         try:
             with _subs_lock:
                 subs = list(SUBS)
-            if subs or (TRADER is not None and TRADER.enabled):   # торговля идёт и без подписчиков на авто-сигналы
+            if subs or wants_market():   # автоторговля и демо-счёт работают и без подписчиков на авто-сигналы
                 st = auto_cycle(sent_state, subs)
                 LAST_CYCLE.clear()
                 LAST_CYCLE.update(st)
@@ -1533,7 +1562,7 @@ def link_text(chat_id):
         f"Владелец бота: {owner}\n\n"
         "<b>Pocket Option</b> — только сигналы\n"
         "У Pocket Option нет официального API для торговли, поэтому бот там сделок не открывает: "
-        "сигнал приходит в чат, сделку вы открываете сами.\n\n"
+        "сигнал приходит в чат, сделку вы открываете сами. Вместо автоторговли есть виртуальный демо-счёт: /demo.\n\n"
         "<b>Как подключить Bybit</b>\n"
         "1. Bybit → профиль → API → создать ключ (системный).\n"
         "2. Права: только «Контракты: ордера и позиции». <b>Вывод средств не включайте.</b>\n"
@@ -1744,6 +1773,261 @@ def trade_loop():
         time.sleep(60)
 
 
+# ═════════════════════════ ВИРТУАЛЬНЫЙ ДЕМО-СЧЁТ ═════════════════════════
+
+PAPER_STAKES = (1, 5, 10, 25, 50, 100)
+PAPER_STARTS = (100, 500, 1000, 5000, 10000)
+PAPER_ICON = {None: "⏳", "win": "✅", "loss": "❌", "tie": "➖", "void": "❔"}
+PAPER_MAX_LINES = 15
+
+
+def paper_can_edit(chat_id):
+    """Демо-счёт виртуальный, поэтому смотреть его может любой. Менять: владелец, а пока владелец не задан — любой."""
+    return not OWNER_ID or chat_id == OWNER_ID
+
+
+def paper_gate(chat_id):
+    if PAPER is None:
+        send(chat_id, "⚠️ Демо-счёт недоступен: положите файлы paper.py и journal.py рядом с main.py.", main_menu())
+        return False
+    return True
+
+
+def paper_edit_gate(chat_id):
+    if not paper_can_edit(chat_id):
+        send(chat_id, "🔒 Менять демо-счёт может только владелец бота. Смотреть его можно: /demo", main_menu())
+        return False
+    return True
+
+
+def paper_bet_pnl(e):
+    stake, pay = e.get("stake", 0.0), e.get("payout", PAYOUT)
+    return stake * pay / 100 if e["result"] == "win" else -stake if e["result"] == "loss" else 0.0
+
+
+def paper_bet_line(e):
+    d = "вверх" if e["dir"] == "BUY" else "вниз"
+    head = f"{PAPER_ICON.get(e['result'], '•')} {escape(e['symbol'])} {TF_LABEL.get(e['tf'], e['tf'])} · {d} {e['score']}/6 · ставка {e.get('stake', 0):g} $"
+    if e["result"] is None:
+        until = datetime.fromtimestamp(e["bar_t"] + (e["exp"] + 1) * int(e["tf"]) * 60, TZ).strftime("%H:%M")
+        return head + f" · итог около {until}"
+    if e["result"] == "void":
+        return head + " · не удалось проверить, ставка возвращена"
+    return head + f" · {paper_bet_pnl(e):+.2f} $"
+
+
+def paper_text(chat_id):
+    s, st = PAPER.settings, PAPER.stats()
+    ret = st["pnl"] / st["start"] * 100 if st["start"] else 0.0
+    lines = ["🎮 <b>Демо-счёт Pocket Option</b> · виртуальный",
+             "Статус: " + ("✅ <b>ВКЛЮЧЁН</b>, бот сам ставит по каждому новому сигналу" if PAPER.enabled else "⏸ выключен"),
+             "Итоги ставок в этот чат: " + ("🔔 приходят" if chat_id in s["chats"] else "🔕 не приходят"), "",
+             f"💰 Баланс: <b>{st['equity']:,.2f} $</b> (старт {st['start']:,.0f} $, {st['pnl']:+,.2f} $, {ret:+.1f}%)"]
+    if st["pending"]:
+        lines.append(f"⏳ Сейчас идёт ставок: {st['pending']} на {st['reserved']:,.2f} $, свободно {st['free']:,.2f} $")
+    lines.append(f"Ставка: <b>{s['stake']:g} $</b> · выплата {PAYOUT:g}% (ставки окупаются, если побед больше {st['be']:.1f}%)")
+    if PAPER.note:
+        lines.append("⚠️ " + escape(PAPER.note))
+    if st["n"] or st["ties"]:
+        w, l, t = st["wins"], st["losses"], st["ties"]
+        lines += ["", f"📊 Закрыто ставок: {w + l + t}: {w}✅ {l}❌" + (f" {t}➖" if t else "")]
+        if st["n"]:
+            lines[-1] += f" · побед {st['rate']:.0f}% (интервал {st['lo']:.0f}–{st['hi']:.0f}%)"
+        if st["n"] < MIN_TRADES:
+            lines.append(f"Ставок пока мало для выводов: нужно хотя бы {MIN_TRADES}.")
+        elif st["lo"] > st["be"]:
+            lines.append("Доля побед выше безубытка даже по нижней границе интервала.")
+        elif st["hi"] < st["be"]:
+            lines.append("⚠️ Доля побед ниже безубытка даже по верхней границе интервала: на этих правилах пока в минусе.")
+        else:
+            lines.append("Интервал накрывает безубыток: сказать, в плюсе правила или в минусе, пока нельзя.")
+    recent = PAPER.recent(5)
+    if recent:
+        lines += ["", "<b>Последние ставки</b>"] + [paper_bet_line(e) for e in recent]
+    lines += ["", "<i>Это не настоящие деньги и не настоящий счёт. Условия идеальные: ставка открывается в момент сигнала, "
+                  "без задержки и проскальзывания, поэтому на настоящем счёте результат будет хуже.</i>"]
+    return "\n".join(lines)
+
+
+def paper_keyboard(chat_id):
+    rows = []
+    if paper_can_edit(chat_id):
+        rows.append([btn("⏹ Выключить", "paper:off") if PAPER.enabled else btn("▶️ Включить", "paper:on")])
+        rows.append([btn("💵 Ставка", "paper:set:stake"), btn("🔄 Сбросить счёт", "paper:reset")])
+    rows.append([btn("🔕 Итоги сюда: выключить" if chat_id in PAPER.settings["chats"] else "🔔 Итоги сюда: включить", "paper:notify")])
+    rows.append([btn("🔄 Обновить", "paper"), btn("🏠 Меню", "menu:main")])
+    return {"inline_keyboard": rows}
+
+
+def show_paper(chat_id, note=""):
+    send(chat_id, (note + "\n\n" if note else "") + paper_text(chat_id), paper_keyboard(chat_id))
+
+
+def paper_stake_screen(chat_id):
+    cur = PAPER.settings["stake"]
+    row = [btn(("✅ " if cur == v else "") + f"{v} $", f"paper:set:stake:{v}") for v in PAPER_STAKES]
+    send(chat_id, f"💵 <b>Ставка демо-счёта</b>\nСейчас: <b>{cur:g} $</b>\n\nСколько бот ставит на каждый сигнал. "
+                  "Своё значение: <code>/demo stake 15</code>",
+         {"inline_keyboard": [row[:3], row[3:], [btn("⬅️ Назад", "paper"), btn("🏠 Меню", "menu:main")]]})
+
+
+def paper_reset_screen(chat_id):
+    st = PAPER.stats()
+    row = [btn(f"{v:,}".replace(",", " ") + " $", f"paper:reset_to:{v}") for v in PAPER_STARTS]
+    send(chat_id, "🔄 <b>Сбросить демо-счёт?</b>\nИстория ставок и статистика начнутся заново с выбранного баланса. "
+                  f"Сейчас на счёте {st['equity']:,.2f} $.\n\nСвой баланс: <code>/demo reset 750</code>",
+         {"inline_keyboard": [row[:3], row[3:], [btn("Отмена", "paper")]]})
+
+
+def do_paper_set(chat_id, name, raw):
+    try:
+        v = PAPER.set(name, raw)
+    except ValueError as e:
+        send(chat_id, f"⚠️ Не подходит: {escape(str(e))}.")
+        return
+    log.info("Демо-счёт: %s = %s (чат %s)", name, v, chat_id)
+    show_paper(chat_id, f"✅ Ставка: <b>{v:g} $</b>")
+
+
+def do_paper_reset(chat_id, raw):
+    try:
+        v = PAPER.reset(raw)
+    except ValueError as e:
+        send(chat_id, f"⚠️ Не подходит: {escape(str(e))}.")
+        return
+    log.info("Демо-счёт сброшен: старт %s (чат %s)", v, chat_id)
+    show_paper(chat_id, f"🔄 Счёт сброшен: стартовый баланс <b>{v:,.0f} $</b>")
+
+
+def do_paper(chat_id, args=()):
+    """/demo — панель. /demo on|off, /demo stake 15, /demo reset 750 — для того, кто может менять счёт."""
+    if not paper_gate(chat_id):
+        return
+    cmd = args[0].lower() if args else ""
+    if cmd in ("on", "off", "stake", "reset"):
+        if not paper_edit_gate(chat_id):
+            return
+        if cmd in ("on", "off"):
+            do_paper_callback(chat_id, cmd)
+        elif cmd == "stake" and len(args) >= 2:
+            do_paper_set(chat_id, "stake", args[1].replace(",", "."))
+        elif cmd == "reset" and len(args) >= 2:
+            do_paper_reset(chat_id, args[1].replace(",", "."))
+        elif cmd == "stake":
+            paper_stake_screen(chat_id)
+        else:
+            paper_reset_screen(chat_id)
+        return
+    show_paper(chat_id)
+
+
+def do_paper_callback(chat_id, rest):
+    if not paper_gate(chat_id):
+        return
+    parts = rest.split(":")
+    action = parts[0]
+    if action == "":
+        show_paper(chat_id)
+    elif action == "notify":
+        on = PAPER.toggle_chat(chat_id)
+        show_paper(chat_id, "🔔 Итоги ставок будут приходить в этот чат." if on else "🔕 Итоги ставок в этот чат больше не приходят.")
+    elif not paper_edit_gate(chat_id):
+        return
+    elif action == "on":
+        PAPER.set("enabled", True)
+        if chat_id not in PAPER.settings["chats"]:
+            PAPER.toggle_chat(chat_id)
+        log.info("Демо-счёт включён (чат %s)", chat_id)
+        _wake.set()    # сразу проверить рынок, не дожидаясь следующего цикла
+        show_paper(chat_id, "✅ Демо-счёт включён. Ставки появятся по новым сигналам, итоги придут в этот чат.")
+    elif action == "off":
+        PAPER.set("enabled", False)
+        log.info("Демо-счёт выключен (чат %s)", chat_id)
+        show_paper(chat_id, "⏸ Демо-счёт выключен. Новых ставок не будет, идущие досчитаются.")
+    elif action == "set" and parts[1:2] == ["stake"]:
+        if len(parts) >= 3:
+            do_paper_set(chat_id, "stake", parts[2])
+        else:
+            paper_stake_screen(chat_id)
+    elif action == "reset":
+        paper_reset_screen(chat_id)
+    elif action == "reset_to" and len(parts) >= 2:
+        do_paper_reset(chat_id, parts[1])
+
+
+def paper_candidates(results):
+    """Сигналы цикла для виртуальных ставок: те же, что получает пользователь (рынок открыт, история пары не в минусе),
+    и только свежие: сигнал появился на последней закрытой свече."""
+    return [r for r in results if r["dir"] != "WAIT" and not r["stale"]
+            and not r.get("edge", {}).get("skip") and is_fresh_signal(r)]
+
+
+def run_paper(results):
+    """Открывает виртуальные ставки по сигналам цикла. Сети здесь нет, только запись в файл. Возвращает число ставок."""
+    if PAPER is None or not PAPER.enabled:
+        return 0
+    opened = 0
+    for r in paper_candidates(results):
+        try:
+            status, info = PAPER.open_bet(r)
+        except Exception:
+            log.exception("Демо-счёт: сбой при открытии ставки %s", r.get("symbol"))
+            continue
+        if status == "opened":
+            opened += 1
+            log.info("Демо-ставка: %s %s %s", r["symbol"], r["dir"], r["tf"])
+        elif status == "skipped":
+            log.info("Демо-ставка %s пропущена: %s", r["symbol"], info)
+    return opened
+
+
+def format_paper_results(entries, st):
+    lines = ["🎮 <b>Итоги демо-ставок</b>"]
+    for e in entries:
+        when = datetime.fromtimestamp(e["sent_at"], TZ).strftime("%H:%M")
+        word = {"win": "выигрыш", "loss": "проигрыш", "tie": "ничья"}[e["result"]]
+        pnl = paper_bet_pnl(e)
+        lines.append(f"{PAPER_ICON[e['result']]} {escape(e['symbol'])} {TF_LABEL.get(e['tf'], e['tf'])} · "
+                     f"{'вверх' if e['dir'] == 'BUY' else 'вниз'} {e['score']}/6 · ставка {e.get('stake', 0):g} $ в {when}: "
+                     f"<b>{word}" + (f" {pnl:+.2f} $" if pnl else "") + "</b>")
+    lines += ["", f"💰 Баланс: {st['equity']:,.2f} $ ({st['pnl']:+,.2f} $ с начала) — подробнее /demo"]
+    return "\n".join(lines)
+
+
+def notify_paper():
+    """Присылает чатам итоги виртуальных ставок. Чатам, которые выключили итоги, ничего не шлёт. Если отправить не вышло
+    (нет связи), повторит в следующую минуту."""
+    by_chat, silent = {}, []
+    wanted = set(PAPER.settings["chats"])
+    for chat, e in PAPER.pending_notifications():
+        if chat in wanted:
+            by_chat.setdefault(chat, []).append(e)
+        else:
+            silent.append((chat, e["id"]))
+    if silent:
+        PAPER.mark_notified(silent)
+    if not by_chat:
+        return 0
+    st = PAPER.stats()
+    sent = 0
+    for chat, items in by_chat.items():
+        items.sort(key=lambda e: e["sent_at"])
+        for i in range(0, len(items), PAPER_MAX_LINES):
+            part = items[i:i + PAPER_MAX_LINES]
+            res = send(chat, format_paper_results(part, st))
+            if res.get("ok") or res.get("error_code") in (400, 403):
+                PAPER.mark_notified([(chat, e["id"]) for e in part])
+                sent += bool(res.get("ok"))
+            else:
+                break
+    return sent
+
+
+def wants_market():
+    """Нужно ли проверять рынок, даже если нет подписчиков на авто-сигналы: идёт автоторговля или демо-счёт."""
+    return bool(TRADER is not None and TRADER.enabled) or bool(PAPER is not None and PAPER.enabled)
+
+
 def start_trading():
     """Автоторговля при запуске бота: проверка безопасности, фоновая проверка сделок и сообщение владельцу."""
     if TRADER is None:
@@ -1847,6 +2131,8 @@ def handle_text(chat_id, text):
         do_trade(chat_id, args)
     elif cmd == "/link":
         do_link(chat_id)
+    elif cmd in ("/demo", "/paper"):
+        do_paper(chat_id, args)
     elif cmd == "/myid":
         send(chat_id, f"Ваш Telegram ID: <code>{chat_id}</code>\n(в личной переписке с ботом; "
                       "он нужен для строки OWNER_ID в файле .env)")
@@ -1896,6 +2182,8 @@ def handle_callback(chat_id, data):
         do_trade_callback(chat_id, rest)
     elif kind == "link":
         do_link(chat_id, test=rest == "test")
+    elif kind == "paper":
+        do_paper_callback(chat_id, rest)
     elif kind in ("sig", "bt"):
         symbol, _, tf = rest.partition(":")
         symbol, source = resolve_symbol(symbol)
@@ -1991,6 +2279,7 @@ def main():
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
         {"command": "mode", "description": "Режим: только сильные сигналы или обычный"},
         {"command": "trade", "description": "Автоторговля на Bybit (для владельца)"},
+        {"command": "demo", "description": "Виртуальный демо-счёт Pocket Option"},
         {"command": "link", "description": "Подключение рынков и ключей"},
         {"command": "myid", "description": "Узнать свой Telegram ID"},
         {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},

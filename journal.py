@@ -53,10 +53,11 @@ class Journal:
         with self.lock:
             return [dict(e) for e in self.entries]
 
-    def add(self, res, kind, exp, now=None, chat=None):
+    def add(self, res, kind, exp, now=None, chat=None, extra=None):
         """Записывает сигнал из результата analyze(). Повторная запись той же свечи и направления в журнал не
         попадает, но чат, которому сигнал ушёл, запоминается (чтобы потом прислать ему итог).
-        kind — «auto» или «manual», exp — экспирация в свечах. Возвращает True, если запись добавлена."""
+        kind — «auto», «manual» или «paper», exp — экспирация в свечах, extra — дополнительные поля записи
+        (например, ставка виртуального счёта). Возвращает True, если запись добавлена."""
         cd = res["cd"]
         now = int(now if now is not None else time.time())
         bar_t = cd["t"][-1]
@@ -67,6 +68,8 @@ class Journal:
             "sent_at": now, "delay": max(0, now - int(res.get("closed_at") or now)), "kind": kind,
             "result": None, "exit": None, "chats": [chat] if chat is not None else [], "notified": [],
         }
+        if extra:
+            entry.update(extra)
         with self.lock:
             if key in self.keys:
                 if chat is not None:
