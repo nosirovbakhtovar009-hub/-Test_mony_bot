@@ -106,7 +106,8 @@ BYBIT_TESTNET = env_num("BYBIT_TESTNET", 0)             # 1 — тестовая
 PAPER_START = env_num("PAPER_START", 1000, float)       # виртуальный демо-счёт: стартовый баланс, $
 PAPER_STAKE = env_num("PAPER_STAKE", 10, float)         # виртуальный демо-счёт: ставка на сигнал, $
 
-CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "TONUSDT", "LTCUSDT"]
+# TONUSDT убран: Bybit закрыл контракты TON 15.06.2026 (переход на GRAM), по нему свечей больше нет
+CRYPTO_PAIRS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "BNBUSDT", "DOGEUSDT", "LTCUSDT"]
 FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJPY", "GBPJPY", "EURGBP", "NZDUSD"]
 
 CRYPTO_BASES = {p[:-4] for p in CRYPTO_PAIRS} | {"ADA", "AVAX", "LINK", "DOT", "TRX", "BCH", "MATIC", "SHIB"}
