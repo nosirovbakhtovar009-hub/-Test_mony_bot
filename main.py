@@ -84,11 +84,16 @@ MIN_SCORE_NORMAL = env_num("MIN_SCORE", 4)              # режим «Обыч�
 ADX_MIN_NORMAL = env_num("ADX_MIN", 20, float)          # режим «Обычный»: ниже этого ADX сигналов нет (0 — фильтр выключен)
 MIN_SCORE_STRONG = max(env_num("STRONG_MIN_SCORE", 5), MIN_SCORE_NORMAL)         # режим «Только сильные» (по умолчанию)
 ADX_MIN_STRONG = max(env_num("STRONG_ADX_MIN", 25, float), ADX_MIN_NORMAL)
+MIN_SCORE_MAX = 6                                       # режим «Максимум 6/6»: должны согласиться все 6 голосов
+ADX_MIN_MAX = max(env_num("MAX_ADX_MIN", 25, float), ADX_MIN_STRONG)
 MIN_SCORE, ADX_MIN = MIN_SCORE_STRONG, ADX_MIN_STRONG   # действующие пороги: их меняет переключатель режима (set_mode)
 MODE = "strong"
 EXPIRY_CANDLES = env_num("EXPIRY_CANDLES", 3)           # экспирация Pocket Option, в свечах
 PAYOUT = env_num("PAYOUT", 85, float)                   # выплата Pocket Option, % (для расчёта безубытка)
 TZ_OFFSET = env_num("TZ_OFFSET", 5)                     # ваш часовой пояс (UTC+5 — Душанбе)
+AUTO_DELAY_SEC = env_num("AUTO_DELAY_SEC", 3)           # авто-проверка стартует через столько секунд после закрытия свечи
+SIGNAL_MAX_DELAY = env_num("SIGNAL_MAX_DELAY", 90)      # авто-сигнал позже этого (сек. после закрытия свечи) не отправляется
+RETRY_WAITS = (5, 5, 10, 15, 20)                        # паузы между повторами, если источник ещё не отдал новую свечу
 MTF_FILTER = env_num("MTF_FILTER", 1)                   # 1 — сигнал должен совпадать с трендом старшего таймфрейма
 RESULT_NOTIFY = env_num("RESULT_NOTIFY", 1)             # 1 — присылать в чат итог каждого сигнала после экспирации
 CHART = env_num("CHART", 1)                             # 1 — присылать к сигналу картинку-график, 0 — только текст
@@ -136,15 +141,19 @@ log = logging.getLogger("signal_bot")
 # ═════════════════════════ РЕЖИМ СИГНАЛОВ ═════════════════════════
 
 MODES = {
+    "max": {"title": "🔒 Максимум 6/6", "short": "максимум 6/6"},
     "strong": {"title": "🎯 Только сильные", "short": "только сильные"},
     "normal": {"title": "📈 Обычный", "short": "обычный"},
 }
-MODE_ALIASES = {"strong": "strong", "strict": "strong", "сильные": "strong", "строгий": "strong",
+MODE_ALIASES = {"max": "max", "maximum": "max", "максимум": "max", "макс": "max", "6/6": "max",
+                "strong": "strong", "strict": "strong", "сильные": "strong", "строгий": "strong",
                 "normal": "normal", "usual": "normal", "обычный": "normal", "обычные": "normal"}
 
 
 def mode_limits(name):
     """Пороги режима: (минимальная сила сигнала из 6, минимальный ADX)."""
+    if name == "max":
+        return MIN_SCORE_MAX, ADX_MIN_MAX
     return (MIN_SCORE_STRONG, ADX_MIN_STRONG) if name == "strong" else (MIN_SCORE_NORMAL, ADX_MIN_NORMAL)
 
 
@@ -190,16 +199,24 @@ _cache_lock = threading.Lock()
 
 
 def get_candles(symbol, source, tf):
-    """Свечи с кэшем на 20 секунд, чтобы не дёргать биржу при каждом нажатии."""
-    key = (symbol, tf)
+    """Свечи с кэшем на 20 секунд, чтобы не дёргать биржу при каждом нажатии. Кэш не переживает закрытие свечи:
+    данные, снятые до границы свечи, после неё уже не отдаются, иначе проверка сразу после закрытия увидела бы
+    прошлую свечу и пропустила сигнал."""
+    key, size = (symbol, tf), int(tf) * 60
     with _cache_lock:
-        hit = _cache.get(key)
-        if hit and time.time() - hit[0] < CACHE_SEC:
+        hit, now = _cache.get(key), time.time()
+        if hit and now - hit[0] < CACHE_SEC and int(hit[0] // size) == int(now // size):
             return hit[1]
     data = fetch_bybit(symbol, tf) if source == "bybit" else fetch_yahoo(symbol, tf)
     with _cache_lock:
         _cache[key] = (time.time(), data)
     return data
+
+
+def drop_cache(symbol, tf):
+    """Забывает кэш пары — для повторного запроса, когда источник ещё не отдал только что закрывшуюся свечу."""
+    with _cache_lock:
+        _cache.pop((symbol, tf), None)
 
 
 def fetch_bybit(symbol, tf):
@@ -226,7 +243,16 @@ def fetch_bybit(symbol, tf):
     if len(rows) < 80:
         raise DataError("Bybit вернул слишком мало свечей для анализа.")
     last_price = float(rows[-1][4])
-    rows = rows[:-1]  # последняя свеча ещё не закрыта — в анализ не берём
+    # В анализ идут только ЗАКРЫТЫЕ свечи. Закрытость считаем по времени сервера Bybit (поле time в ответе), а не по
+    # часам телефона: так сбой часов на пару секунд не превратит ещё идущую свечу в «закрытую». Если времени в ответе
+    # нет, отбрасываем последнюю свечу, как раньше.
+    size, now = int(tf) * 60, (data.get("time") or 0) / 1000
+    if abs(now - time.time()) < 3600:
+        rows = [x for x in rows if int(x[0]) // 1000 + size <= now]
+    else:
+        rows = rows[:-1]
+    if len(rows) < 80:
+        raise DataError("Bybit вернул слишком мало закрытых свечей для анализа.")
     return {
         "t": [int(x[0]) // 1000 for x in rows],
         "o": [float(x[1]) for x in rows],
@@ -399,6 +425,30 @@ def adx(h, l, c, n=14):
     return out
 
 
+def dmi(h, l, c, n=14):
+    """+DI и −DI по Уайлдеру (0–100): кто сейчас сильнее, покупатели или продавцы. Нужны для шестого голоса
+    режима «Максимум 6/6» (сглаживание то же, что в adx)."""
+    m = len(c)
+    pdi, mdi = [None] * m, [None] * m
+    if m < n + 1:
+        return pdi, mdi
+    tr, pdm, mdm = [0.0] * m, [0.0] * m, [0.0] * m
+    for i in range(1, m):
+        up, dn = h[i] - h[i - 1], l[i - 1] - l[i]
+        pdm[i] = up if up > dn and up > 0 else 0.0
+        mdm[i] = dn if dn > up and dn > 0 else 0.0
+        tr[i] = max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1]))
+    s_tr, s_p, s_m = sum(tr[1:n + 1]), sum(pdm[1:n + 1]), sum(mdm[1:n + 1])
+    for i in range(n, m):
+        if i > n:
+            s_tr += tr[i] - s_tr / n
+            s_p += pdm[i] - s_p / n
+            s_m += mdm[i] - s_m / n
+        pdi[i] = 100 * s_p / s_tr if s_tr else 0.0
+        mdi[i] = 100 * s_m / s_tr if s_tr else 0.0
+    return pdi, mdi
+
+
 def resample(cd, htf_min):
     """Склеивает свечи в более крупные. Возвращает номера корзин и свечи [open, high, low, close].
     Первая корзина отбрасывается: данные начинаются где-то посередине, и она неполная."""
@@ -451,10 +501,11 @@ def compute(cd):
     hist = [m - s if m is not None and s is not None else None for m, s in zip(macd, signal)]
     k, d = stochastic(h, l, c)
     bb_up, bb_lo = bollinger(c)
+    pdi, mdi = dmi(h, l, c)
     return {
         "c": c, "ema9": ema(c, 9), "ema21": ema(c, 21), "ema50": ema(c, 50),
         "hist": hist, "rsi": rsi(c), "k": k, "d": d, "bb_up": bb_up, "bb_lo": bb_lo, "atr": atr(h, l, c),
-        "adx": adx(h, l, c),
+        "adx": adx(h, l, c), "pdi": pdi, "mdi": mdi,
     }
 
 
@@ -462,8 +513,13 @@ NEED_NOW = ("ema9", "ema21", "ema50", "hist", "rsi", "k", "d", "bb_up", "bb_lo",
 NEED_PREV = ("ema9", "ema21", "hist")
 
 
-def evaluate(ind, i):
-    """Каждый из 6 индикаторов голосует: +1 (вверх), −1 (вниз) или 0. Сумма — сила сигнала."""
+def evaluate(ind, i, mode=None):
+    """Каждый из 6 индикаторов голосует: +1 (вверх), −1 (вниз) или 0. Сумма — сила сигнала.
+    Боллинджер — контртрендовый голос («цена у края канала — жди отскок»), и все остальные пять голосов за тренд
+    с ним одновременно почти не бывают: на 117 тыс. тестовых свечей 6/6 не было ни разу. Поэтому в режиме
+    «Максимум 6/6» шестым голосует ADX/DI (тренд набирает силу и покупатели/продавцы на нашей стороне), а роль
+    Боллинджера берёт на себя фильтр «не входить за краем канала» (см. check_filters)."""
+    mode = mode or MODE
     if i < 1 or any(ind[key][i] is None for key in NEED_NOW) or any(ind[key][i - 1] is None for key in NEED_PREV):
         return None
     c = ind["c"][i]
@@ -514,14 +570,30 @@ def evaluate(ind, i):
         v, text = 0, "в зоне перекупленности" if k >= 80 else "в зоне перепроданности"
     votes.append(("Стохастик", v, f"{k:.0f} — {text}"))
 
-    # 6. Полосы Боллинджера
-    if c < lo:
-        v, text = 1, "цена ниже нижней полосы — возможен отскок"
-    elif c > up:
-        v, text = -1, "цена выше верхней полосы — возможен откат"
+    if mode == "max":
+        # 6. ADX/DI: направление движения подтверждено и тренд не выдыхается
+        a, a_prev = ind["adx"][i], ind["adx"][i - 1]
+        p, q = ind["pdi"][i], ind["mdi"][i]
+        if a is None or a_prev is None or p is None or q is None:
+            v, text = 0, "мало данных"
+        elif a < a_prev:
+            v, text = 0, f"{a:.0f} — тренд теряет силу"
+        elif p > q:
+            v, text = 1, f"{a:.0f} и растёт — покупатели сильнее (+DI выше −DI)"
+        elif q > p:
+            v, text = -1, f"{a:.0f} и растёт — продавцы сильнее (−DI выше +DI)"
+        else:
+            v, text = 0, f"{a:.0f} — нет перевеса"
+        votes.append(("ADX/DI", v, text))
     else:
-        v, text = 0, "цена внутри канала"
-    votes.append(("Боллинджер", v, text))
+        # 6. Полосы Боллинджера
+        if c < lo:
+            v, text = 1, "цена ниже нижней полосы — возможен отскок"
+        elif c > up:
+            v, text = -1, "цена выше верхней полосы — возможен откат"
+        else:
+            v, text = 0, "цена внутри канала"
+        votes.append(("Боллинджер", v, text))
 
     return {"score": sum(x[1] for x in votes), "votes": votes, "atr": ind["atr"][i]}
 
@@ -546,6 +618,12 @@ def check_filters(ind, i, d, tf):
             return False, "мало данных для ADX"
         if a < ADX_MIN:
             return False, f"боковик (ADX {a:.0f} < {ADX_MIN:.0f})"
+    if MODE == "max":   # Боллинджер в этом режиме не голосует, а защищает от входа «на излёте»
+        c, up, lo = ind["c"][i], ind["bb_up"][i], ind["bb_lo"][i]
+        if d == "BUY" and up is not None and c > up:
+            return False, "цена выше верхней полосы Боллинджера — вход поздний, возможен откат"
+        if d == "SELL" and lo is not None and c < lo:
+            return False, "цена ниже нижней полосы Боллинджера — вход поздний, возможен отскок"
     if MTF_FILTER:
         t = ind["htf"][i]
         name = TF_LABEL.get(str(HTF_MAP[tf]), f"{HTF_MAP[tf] // 60}ч")
@@ -667,6 +745,21 @@ def fmt_time(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%d.%m %H:%M") + f" (UTC{TZ_OFFSET:+d})"
 
 
+def fmt_hms(ts):
+    """Время с секундами в вашем часовом поясе: 17:05:00."""
+    return datetime.fromtimestamp(ts, TZ).strftime("%H:%M:%S")
+
+
+def fmt_age(sec):
+    """«4 с», «2 мин 10 с», «1 ч 5 мин» — сколько прошло."""
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec} с"
+    if sec < 3600:
+        return f"{sec // 60} мин" + (f" {sec % 60} с" if sec % 60 else "")
+    return f"{sec // 3600} ч" + (f" {sec % 3600 // 60} мин" if sec % 3600 // 60 else "")
+
+
 def forex_weekend():
     now = datetime.now(timezone.utc)
     wd = now.weekday()
@@ -706,7 +799,28 @@ def trade_levels(res):
     return {"sl": price - sgn * 1.5 * a, "tp1": price + sgn * 1.5 * a, "tp2": price + sgn * 3 * a}
 
 
-def format_signal(res):
+def timing_lines(res, now):
+    """Точное время сигнала: когда закрылась свеча, до какого момента входить и когда экспирация.
+    Экспирация считается от закрытия свечи сигнала — так же журнал и демо-счёт проверяют результат."""
+    closed = res["closed_at"]
+    age = now - closed
+    exp_at = closed + int(res["tf"]) * 60 * EXPIRY_CANDLES
+    mins = int(res["tf"]) * EXPIRY_CANDLES
+    if age <= SIGNAL_MAX_DELAY:
+        return [f"⏱ <b>Вход: сразу</b>, не позже {fmt_hms(closed + SIGNAL_MAX_DELAY)} "
+                f"(свеча закрылась в {fmt_hms(closed)}, прошло {fmt_age(age)})",
+                f"🏁 <b>Экспирация: {fmt_hms(exp_at)}</b> ({mins} мин от закрытия свечи). "
+                "Если на Pocket Option есть экспирация по времени — выберите это время."]
+    if now >= exp_at:
+        return [f"⚠️ <b>Сигнал устарел:</b> свеча закрылась в {fmt_hms(closed)} ({fmt_age(age)} назад), "
+                f"экспирация {fmt_hms(exp_at)} уже прошла. Входить по нему не нужно."]
+    return [f"⚠️ <b>Сигналу уже {fmt_age(age)}</b> (свеча закрылась в {fmt_hms(closed)}): вход с опозданием, "
+            "цена могла уйти от точки сигнала. Надёжнее дождаться следующего.",
+            f"🏁 Экспирация по плану: {fmt_hms(exp_at)}"]
+
+
+def format_signal(res, now=None):
+    now = time.time() if now is None else now
     sym, tf, ev, d = res["symbol"], res["tf"], res["ev"], res["dir"]
     src = "Bybit" if res["source"] == "bybit" else "Форекс"
     lines = [f"{DIR_ICON[d]} <b>{sym}</b> · {TF_LABEL[tf]} · {src}"]
@@ -748,13 +862,15 @@ def format_signal(res):
         po_name = f"{sym[:-4]}/USD" if res["source"] == "bybit" else f"{sym[:3]}/{sym[3:]}"
         lines += ["", f"📱 Pocket Option ({po_name}): <b>{'ВВЕРХ ⬆️' if buy else 'ВНИЗ ⬇️'}</b>, "
                       f"экспирация {int(tf) * EXPIRY_CANDLES} мин"]
+        lines += timing_lines(res, now)
         if res.get("edge"):
             lines += ["", edge_line(res["edge"])]
 
     lines += ["", "<b>Индикаторы</b>"]
     lines += [f"{VOTE_ICON[v]} {name}: {text}" for name, v, text in ev["votes"]]
-    lines += ["", f"🕒 Свеча закрыта: {fmt_time(res['closed_at'])}",
-              "<i>Это не финансовый совет. Сначала проверяйте на демо-счёте.</i>"]
+    if d == "WAIT":
+        lines += ["", f"🕒 Свеча закрыта: {fmt_time(res['closed_at'])}, {fmt_age(now - res['closed_at'])} назад"]
+    lines += ["", "<i>Это не финансовый совет. Сначала проверяйте на демо-счёте.</i>"]
     return "\n".join(lines)
 
 
@@ -833,7 +949,8 @@ def help_text():
     return (
         "👋 <b>Сигнальный бот · Bybit + Pocket Option</b>\n\n"
         "Анализирую графики по 6 индикаторам (тренд EMA50, EMA 9/21, MACD, RSI, стохастик, Боллинджер). "
-        "Каждый голосует «вверх» или «вниз», сумма голосов — сила сигнала. "
+        "Каждый голосует «вверх» или «вниз», сумма голосов — сила сигнала (в режиме «Максимум 6/6» вместо "
+        "Боллинджера голосует ADX/DI). В сигнале — точное время входа и экспирации. "
         f"Сигнал даётся, когда сила ≥ {MIN_SCORE} из 6.\n"
         f"Режим сейчас: <b>{MODES[MODE]['short']}</b> (сила ≥ {MIN_SCORE}/6, ADX ≥ {ADX_MIN:.0f}). "
         "Переключить: /mode\n\n"
@@ -845,7 +962,7 @@ def help_text():
         "• /scan — найти самые сильные сигналы сейчас\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
-        "• /mode — только сильные сигналы или обычный режим\n"
+        "• /mode — максимум 6/6, только сильные сигналы или обычный режим\n"
         "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
         "• /demo — виртуальный демо-счёт Pocket Option: бот сам «ставит» по сигналам и считает баланс\n"
         "• /journal — реальные результаты присланных сигналов"
@@ -861,10 +978,14 @@ def help_text():
 
 
 def mode_text():
+    sc_m, adx_m = mode_limits("max")
     sc_s, adx_s = mode_limits("strong")
     sc_n, adx_n = mode_limits("normal")
     return ("🎚 <b>Режим сигналов</b>\n"
             f"Сейчас: <b>{MODES[MODE]['title']}</b> (сила ≥ {MIN_SCORE}/6, ADX ≥ {ADX_MIN:.0f})\n\n"
+            f"{MODES['max']['title']}: согласны все {sc_m} голосов из {sc_m} и ADX ≥ {adx_m:.0f}. Шестым голосует "
+            "не Боллинджер, а ADX/DI (тренд набирает силу, перевес на стороне сигнала); Боллинджер не даёт входить "
+            "за краем канала. Сигналов совсем мало, бывают сутки без единого.\n"
             f"{MODES['strong']['title']}: сила ≥ {sc_s}/6 и ADX ≥ {adx_s:.0f}. Сигналов меньше, они чище.\n"
             f"{MODES['normal']['title']}: сила ≥ {sc_n}/6 и ADX ≥ {adx_n:.0f}. Сигналов больше, слабых тоже.\n\n"
             "Режим общий для всех, кто пользуется ботом, и сохраняется после перезапуска. "
@@ -1135,8 +1256,10 @@ def toggle_sub(chat_id):
     return on
 
 
-def scan(tf):
-    pairs = [(s, "bybit") for s in CRYPTO_PAIRS] + [(s, "yahoo") for s in FOREX_PAIRS]
+def scan(tf, pairs=None):
+    """Анализ всех пар (или только переданных [(символ, источник), ...])."""
+    if pairs is None:
+        pairs = [(s, "bybit") for s in CRYPTO_PAIRS] + [(s, "yahoo") for s in FOREX_PAIRS]
 
     def job(pair):
         try:
@@ -1154,50 +1277,104 @@ def scan(tf):
 LAST_CYCLE = {}   # итоги последней проверки рынка для авто-сигналов — показывает команда /status
 
 
-def auto_cycle(sent_state, subs):
-    """Одна проверка рынка для авто-сигналов. Возвращает статистику: почему сигналов нет или сколько отправлено."""
-    allres = scan(AUTO_TF)
+def candle_boundary(now=None, tf=None):
+    """Время закрытия последней закрытой свечи (она же открытие текущей)."""
+    size = int(tf or AUTO_TF) * 60
+    return int((time.time() if now is None else now) // size) * size
+
+
+def next_check_time(now=None):
+    """Когда авто-проверка стартует в следующий раз: через AUTO_DELAY_SEC после ближайшего закрытия свечи
+    (раз в AUTO_INTERVAL_MIN минут, кратно длине свечи)."""
+    now = time.time() if now is None else now
+    size = int(AUTO_TF) * 60
+    step = max(size, round(AUTO_INTERVAL_MIN * 60 / size) * size)
+    return (int(now // step) + 1) * step + AUTO_DELAY_SEC
+
+
+def auto_cycle(sent_state, subs, boundary=None):
+    """Одна проверка рынка для авто-сигналов. Возвращает статистику: почему сигналов нет или сколько отправлено.
+
+    boundary — время закрытия свечи, к которому идёт проверка (так зовёт auto_loop). Тогда включается контроль
+    времени: пара, по которой источник ещё не отдал эту свечу, перезапрашивается (RETRY_WAITS), а сигнал старше
+    SIGNAL_MAX_DELAY секунд после закрытия свечи или «тянущийся» с прошлых свечей не отправляется: вход по нему
+    уже неточный. Без boundary — старое поведение (проверка «как есть»)."""
+    st = {"time": time.time(), "pairs": 0, "errors": 0, "closed": 0, "raw": 0, "live": 0,
+          "sent": 0, "repeat": 0, "skipped_edge": 0, "late": 0, "behind": 0, "retries": 0,
+          "boundary": boundary, "lag": None if boundary is None else max(0.0, time.time() - boundary),
+          "error_text": ""}
+    latest, pending, waits, dead = {}, None, list(RETRY_WAITS) if boundary is not None else [], set()
+    while True:
+        part = scan(AUTO_TF) if pending is None else scan(AUTO_TF, pending)
+        for r in part:
+            latest[r["symbol"]] = r
+        results = [r for r in part if "error" not in r and not r["stale"]]
+        now = time.time()
+        behind = [r for r in results if boundary is not None and r["closed_at"] < boundary]
+        late = {id(r) for r in results if boundary is not None and r["closed_at"] >= boundary
+                and now - r["closed_at"] > SIGNAL_MAX_DELAY}
+        behind_ids = {id(r) for r in behind}
+        results = [r for r in results if id(r) not in behind_ids]
+        fresh = [r for r in results if id(r) not in late]    # по ним можно торговать и слать сигналы
+        if TRADER is not None and TRADER.enabled and fresh:
+            threading.Thread(target=run_trading, args=(fresh,), daemon=True).start()
+        if PAPER is not None and PAPER.enabled and fresh:
+            try:
+                run_paper(fresh)
+            except Exception:
+                log.exception("Ошибка демо-счёта")
+        for chat in subs:
+            if chat in dead:
+                continue
+            state = sent_state.setdefault(chat, {})
+            for r in results:
+                d, was = r["dir"], state.get(r["symbol"])
+                if d == "WAIT":
+                    state[r["symbol"]] = d
+                    continue
+                if d == was:
+                    st["repeat"] += 1   # этот же сигнал уже отправляли, пока он не пропадёт
+                    continue
+                if boundary is not None and (id(r) in late or not is_fresh_signal(r)):
+                    # запоздал, либо тянется с прошлых свечей (например, бот перезапускали) — это не точка входа
+                    if id(r) in late:
+                        st["late"] += 1
+                    else:
+                        st["repeat"] += 1
+                        state[r["symbol"]] = d
+                    continue
+                if AUTO_REQUIRE_EDGE and r.get("edge", {}).get("skip"):
+                    st["skipped_edge"] += 1   # история пары статистически в минусе; пользователю не отправляли
+                    state[r["symbol"]] = "WAIT"
+                    continue
+                res = send_signal(chat, r, signal_keyboard(r["symbol"], AUTO_TF), prefix="🔔 <b>Авто-сигнал</b>\n")
+                if res.get("error_code") == 403:  # пользователь заблокировал бота
+                    with _subs_lock:
+                        SUBS.discard(chat)
+                        save_subs()
+                    sent_state.pop(chat, None)
+                    dead.add(chat)
+                    break
+                if res.get("ok"):
+                    state[r["symbol"]] = d   # запоминаем только доставленный сигнал: при сбое сети повторим в след. цикле
+                    st["sent"] += 1
+                    journal_add(r, "auto", chat)
+        if not behind or not waits:
+            break
+        # источник (чаще форекс) ещё не отдал свечу, закрывшуюся на границе: подождать и спросить только эти пары
+        time.sleep(waits.pop(0))
+        st["retries"] += 1
+        for r in behind:
+            drop_cache(r["symbol"], AUTO_TF)
+        pending = [(r["symbol"], r["source"]) for r in behind]
+    allres = list(latest.values())
     errors = [r for r in allres if "error" in r]
     good = [r for r in allres if "error" not in r]
-    closed = [r for r in good if r["stale"]]
-    results = [r for r in good if not r["stale"]]
-    st = {"time": time.time(), "pairs": len(allres), "errors": len(errors), "closed": len(closed),
-          "raw": sum(1 for r in results if r["raw_dir"] != "WAIT"),     # сигналы до фильтров
-          "live": sum(1 for r in results if r["dir"] != "WAIT"),        # после фильтров
-          "sent": 0, "repeat": 0, "skipped_edge": 0,
-          "error_text": "; ".join(sorted({r["error"] for r in errors}))[:300]}
-    if TRADER is not None and TRADER.enabled and results:
-        threading.Thread(target=run_trading, args=(results,), daemon=True).start()
-    if PAPER is not None and PAPER.enabled and results:
-        try:
-            run_paper(results)
-        except Exception:
-            log.exception("Ошибка демо-счёта")
-    for chat in subs:
-        state = sent_state.setdefault(chat, {})
-        for r in results:
-            d, was = r["dir"], state.get(r["symbol"])
-            if d == "WAIT":
-                state[r["symbol"]] = d
-                continue
-            if d == was:
-                st["repeat"] += 1   # этот же сигнал уже отправляли, пока он не пропадёт
-                continue
-            if AUTO_REQUIRE_EDGE and r.get("edge", {}).get("skip"):
-                st["skipped_edge"] += 1   # история пары статистически в минусе; пользователю не отправляли
-                state[r["symbol"]] = "WAIT"
-                continue
-            res = send_signal(chat, r, signal_keyboard(r["symbol"], AUTO_TF), prefix="🔔 <b>Авто-сигнал</b>\n")
-            if res.get("error_code") == 403:  # пользователь заблокировал бота
-                with _subs_lock:
-                    SUBS.discard(chat)
-                    save_subs()
-                sent_state.pop(chat, None)
-                break
-            if res.get("ok"):
-                state[r["symbol"]] = d   # запоминаем только доставленный сигнал: при сбое сети повторим в след. цикле
-                st["sent"] += 1
-                journal_add(r, "auto", chat)
+    live = [r for r in good if not r["stale"]]
+    st.update(pairs=len(allres), errors=len(errors), closed=sum(1 for r in good if r["stale"]),
+              raw=sum(1 for r in live if r["raw_dir"] != "WAIT"),       # сигналы до фильтров
+              live=sum(1 for r in live if r["dir"] != "WAIT"),          # после фильтров
+              behind=len(behind), error_text="; ".join(sorted({r["error"] for r in errors}))[:300])
     return st
 
 
@@ -1208,21 +1385,26 @@ def auto_loop():
             with _subs_lock:
                 subs = list(SUBS)
             if subs or wants_market():   # автоторговля и демо-счёт работают и без подписчиков на авто-сигналы
-                st = auto_cycle(sent_state, subs)
+                st = auto_cycle(sent_state, subs, candle_boundary())
                 LAST_CYCLE.clear()
                 LAST_CYCLE.update(st)
                 log.info("Авто: пар %d (ошибок %d, форекс закрыт %d) · сигналов до фильтров %d, после %d · "
-                         "отправлено %d, уже были %d, отсеяно по истории %d",
+                         "отправлено %d, уже были %d, запоздало %d, отсеяно по истории %d · старт через %.0f с "
+                         "после закрытия свечи, повторов %d",
                          st["pairs"], st["errors"], st["closed"], st["raw"], st["live"],
-                         st["sent"], st["repeat"], st["skipped_edge"])
+                         st["sent"], st["repeat"], st["late"], st["skipped_edge"], st["lag"], st["retries"])
                 if st["errors"]:
                     log.warning("Авто: не удалось получить данные: %s", st["error_text"])
+                if st["behind"]:
+                    log.warning("Авто: источник не отдал свежую свечу по %d парам — пропущены до следующей проверки",
+                                st["behind"])
             for chat in list(sent_state):
                 if chat not in SUBS:
                     sent_state.pop(chat, None)
         except Exception:
             log.exception("Ошибка в авто-сигналах")
-        _wake.wait(AUTO_INTERVAL_MIN * 60)
+        # следующая проверка — сразу после ближайшего закрытия свечи, а не «через 5 минут от конца этой»
+        _wake.wait(max(1.0, next_check_time() - time.time()))
         _wake.clear()
 
 
@@ -1232,7 +1414,8 @@ def format_status(chat_id):
              f"Авто-сигналы: {'🔔 включены' if on else '🔕 выключены — включить: /auto'}",
              f"Режим сигналов: {MODES[MODE]['title']} (сменить: /mode)",
              f"Фильтры: ADX ≥ {ADX_MIN:.0f}" + (" · старший таймфрейм" if MTF_FILTER else "")
-             + f" · сила ≥ {MIN_SCORE}/6 · таймфрейм {TF_LABEL[AUTO_TF]}"]
+             + f" · сила ≥ {MIN_SCORE}/6 · таймфрейм {TF_LABEL[AUTO_TF]}",
+             f"Проверка рынка — сразу после закрытия свечи. Следующая: {fmt_hms(next_check_time())}"]
     st = LAST_CYCLE
     if not st:
         lines.append("Проверок рынка ещё не было" + ("." if on else " (авто выключено)."))
@@ -1245,6 +1428,13 @@ def format_status(chat_id):
         f"• сигналов по индикаторам: {st['raw']}, после фильтров: {st['live']}",
         f"• отправлено: {st['sent']}, уже отправляли ранее: {st['repeat']}, отсеяно по истории: {st['skipped_edge']}",
     ]
+    if st.get("lag") is not None:
+        lines.append(f"• проверка стартовала через {st['lag']:.0f} с после закрытия свечи"
+                     + (f", повторных запросов к источнику: {st['retries']}" if st.get("retries") else ""))
+    if st.get("late"):
+        lines.append(f"• запоздавших сигналов (старше {SIGNAL_MAX_DELAY} с после закрытия свечи) не отправлено: {st['late']}")
+    if st.get("behind"):
+        lines.append(f"• источник не успел отдать свежую свечу по {st['behind']} парам — они пропущены до следующей проверки")
     if st["errors"]:
         lines.append(f"⚠️ Нет данных по {st['errors']} парам: {escape(st['error_text'])}")
     if st["raw"] and not st["live"]:
@@ -2074,10 +2264,13 @@ def do_scan(chat_id, tf):
 
 def do_auto(chat_id):
     if toggle_sub(chat_id):
-        send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nКаждые {AUTO_INTERVAL_MIN} мин проверяю "
-                      f"{len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на таймфрейме {TF_LABEL[AUTO_TF]} "
-                      f"и пишу, когда появляется сигнал силой ≥ {MIN_SCORE}/6, прошедший фильтры."
+        send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nПроверяю {len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на "
+                      f"таймфрейме {TF_LABEL[AUTO_TF]} сразу после закрытия каждой свечи и пишу, когда появляется "
+                      f"сигнал силой ≥ {MIN_SCORE}/6, прошедший фильтры. В сигнале указаны точное время входа и "
+                      f"экспирации; запоздавший больше чем на {SIGNAL_MAX_DELAY} с не отправляю — вход по нему уже "
+                      "неточный."
                       + (" Пары, где история статистически в минусе, пропускаю." if AUTO_REQUIRE_EDGE else "")
+                      + f"\nСледующая проверка: {fmt_hms(next_check_time())}."
                       + "\nПочему нет сигналов: /status. Выключить: /auto")
     else:
         send(chat_id, "🔕 Авто-сигналы выключены. Включить снова: /auto")
