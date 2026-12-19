@@ -16,6 +16,10 @@ MAX_ENTRIES = 5000        # старые проверенные записи у�
 MARGIN = 20               # секунд после закрытия свечи выхода, прежде чем проверять результат
 GIVE_UP = 24 * 3600       # если выходной свечи нет сутки после срока (выходные и т.п.) — запись «не проверена»
 NOTIFY_MAX_AGE = 6 * 3600  # итог, не доставленный за 6 часов после проверки, уже не отправляем
+REMIND_MIN_LEFT = 3       # за столько секунд до выхода напоминание уже не отправляем: бессмысленно
+REMIND_GAP = 15           # напоминаем, только если сигнал пришёл минимум за (напоминание + столько) секунд до выхода
+HORIZONS = (1, 2, 3, 4, 6)  # через сколько свечей считаем исход для статистики «какая экспирация лучше»
+HORIZON_WINDOW = 12 * 3600  # исходы по срокам считаем только для сигналов не старше этого (дальше свечей уже нет)
 
 
 class Journal:
@@ -130,6 +134,108 @@ class Journal:
             with self.lock:
                 self._save()
         return changed
+
+    def settle_horizons(self, now=None):
+        """Для статистики «какая экспирация лучше»: для каждого сигнала записывает исход при выходе через 1, 2, 3… свечей
+        (`by_h`), как только свеча выхода закрылась. На итог сигнала по основной экспирации это не влияет. Бот сам
+        экспирацию не подбирает: это только данные для вывода в /journal. Возвращает, сколько исходов записано."""
+        now = now if now is not None else time.time()
+        groups, changed = {}, 0
+        with self.lock:
+            for e in self.entries:
+                if e.get("h_done") or e.get("kind") == "paper":
+                    continue
+                tf = int(e["tf"])
+                if now - e["bar_t"] > HORIZON_WINDOW:     # свечей такой давности у источника уже нет
+                    e["h_done"] = True
+                    changed += 1
+                    continue
+                by_h = e.get("by_h", {})
+                if any(str(h) not in by_h and e["bar_t"] + (h + 1) * tf * 60 + MARGIN <= now for h in HORIZONS):
+                    groups.setdefault((e["symbol"], e["source"], e["tf"]), []).append(e["id"])
+        for (symbol, source, tf), ids in groups.items():
+            try:
+                cd = self.fetch(symbol, source, tf)
+            except Exception as exc:
+                log.info("Журнал: нет свечей для сроков %s %s: %s", symbol, tf, exc)
+                continue
+            closes = dict(zip(cd["t"], cd["c"]))
+            newest = cd["t"][-1]
+            size = int(tf) * 60
+            with self.lock:
+                by_id = {e["id"]: e for e in self.entries}
+                for i in ids:
+                    e = by_id.get(i)
+                    if e is None:
+                        continue
+                    by_h = e.setdefault("by_h", {})
+                    for h in HORIZONS:
+                        k = str(h)
+                        exit_t = e["bar_t"] + h * size
+                        if k in by_h or exit_t + size + MARGIN > now:
+                            continue
+                        if exit_t in closes:
+                            diff = closes[exit_t] - e["entry"]
+                            by_h[k] = "tie" if diff == 0 else ("win" if (diff > 0) == (e["dir"] == "BUY") else "loss")
+                        elif newest > exit_t or now - (exit_t + size) > GIVE_UP:
+                            by_h[k] = "void"
+                        else:
+                            continue
+                        changed += 1
+                    if all(str(h) in by_h for h in HORIZONS):
+                        e["h_done"] = True
+        if changed:
+            with self.lock:
+                self._save()
+        return changed
+
+    def horizon_stats(self):
+        """{свечей: (победы, поражения, ничьи)} по сигналам (кроме демо-счёта), у которых исход при таком выходе известен."""
+        out = {h: [0, 0, 0] for h in HORIZONS}
+        with self.lock:
+            for e in self.entries:
+                if e.get("kind") == "paper":
+                    continue
+                for h in HORIZONS:
+                    r = e.get("by_h", {}).get(str(h))
+                    if r in ("win", "loss", "tie"):
+                        out[h][("win", "loss", "tie").index(r)] += 1
+        return {h: tuple(v) for h, v in out.items()}
+
+    def pending_reminders(self, now=None, lead=60):
+        """Напоминания о скором выходе: список пар (chat_id, запись) для сигналов, у которых до момента выхода осталось
+        не больше `lead`, но не меньше REMIND_MIN_LEFT секунд, и чату об этом ещё не напомнили. Сигнал, пришедший
+        слишком близко к выходу (напоминать «через минуту» нечего), и демо-ставки пропускаются."""
+        now = now if now is not None else time.time()
+        out = []
+        if lead <= 0:
+            return out
+        with self.lock:
+            for e in self.entries:
+                if e["result"] is not None or e.get("kind") not in ("auto", "manual"):
+                    continue
+                due = self._due(e)
+                if not REMIND_MIN_LEFT <= due - now <= lead:
+                    continue
+                if due - e.get("sent_at", 0) < lead + REMIND_GAP:
+                    continue
+                for chat in e.get("chats", []):
+                    if chat not in e.get("reminded", []):
+                        out.append((chat, dict(e)))
+        return out
+
+    def mark_reminded(self, pairs):
+        """Отмечает, что чату (chat_id, id записи) напоминание отправлено или больше не нужно."""
+        with self.lock:
+            by_id = {e["id"]: e for e in self.entries}
+            changed = False
+            for chat, entry_id in pairs:
+                e = by_id.get(entry_id)
+                if e is not None and chat not in e.setdefault("reminded", []):
+                    e["reminded"].append(chat)
+                    changed = True
+            if changed:
+                self._save()
 
     def pending_notifications(self, now=None, max_age=NOTIFY_MAX_AGE):
         """Итоги, о которых чатам ещё не сообщили: список пар (chat_id, запись). Только выигрыш, проигрыш и ничья,

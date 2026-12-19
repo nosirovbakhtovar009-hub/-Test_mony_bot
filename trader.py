@@ -34,8 +34,14 @@ MAX_DELAY = 600                # сигнал старше стольки сек
 MAX_TRADES = 500               # столько записей хранится в trader.json
 CLOSE_WAIT = 15 * 60           # сколько ждать закрытого PnL после исчезновения позиции, секунд
 INSTR_TTL = 6 * 3600           # как долго помнить параметры контракта (шаг объёма и т.п.)
+MIN_HOLD = 30                  # если до выхода по времени меньше стольких секунд, по времени сделку не закрываем
+EXIT_WARN_TRIES = 3            # после стольких неудачных попыток закрыть по времени предупреждаем владельца
+EXIT_GIVE_UP = 600             # через столько секунд после срока перестаём пытаться закрыть по времени
+EXIT_ENTRY_SLACK = 60000       # позиция, созданная позже нашей больше чем на столько мс, — не наша
+EXIT_FINAL = ("filled", "gone", "foreign", "failed")   # состояния выхода по времени, после которых больше ничего не делаем
 
-DEFAULTS = {"enabled": False, "amount": 10.0, "leverage": 1, "max_positions": 3, "daily_loss": 20.0, "tp": 2}
+DEFAULTS = {"enabled": False, "amount": 10.0, "leverage": 1, "max_positions": 3, "daily_loss": 20.0, "tp": 2,
+            "time_exit": True}
 
 ERROR_HINTS = {
     10002: "часы на телефоне расходятся с биржей: включите автоматическое время",
@@ -46,7 +52,9 @@ ERROR_HINTS = {
     10010: "IP-адрес телефона не входит в список разрешённых для этого ключа",
     33004: "срок действия ключа API истёк",
     110007: "не хватает средств для ордера",
-    110017: "позиции нет, закрывать нечего",
+    110017: "объём ордера округлился до нуля (или закрывать нечего)",
+    110034: "по этому контракту нет позиции",
+    110072: "ордер с таким номером уже отправлялся",
 }
 
 
@@ -172,7 +180,14 @@ class Trader:
     @staticmethod
     def clean(name, value):
         """Проверяет значение настройки и возвращает его в нужном виде; ValueError с понятным текстом, если оно недопустимо."""
-        if name == "enabled":
+        if name in ("enabled", "time_exit"):
+            if isinstance(value, str):
+                v = value.strip().lower()
+                if v in ("1", "true", "on", "yes", "да", "вкл"):
+                    return True
+                if v in ("0", "false", "off", "no", "нет", "выкл", ""):
+                    return False
+                raise ValueError("нужно вкл или выкл")
             return bool(value)
 
         def num(cast):
@@ -452,7 +467,7 @@ class Trader:
             if any(t["id"] == sid for t in self.trades):
                 return {"status": "duplicate"}
             rec = {"id": sid, "symbol": sig["symbol"], "dir": sig["dir"], "tf": sig["tf"], "score": sig["score"],
-                   "status": "sending", "at": now}
+                   "status": "sending", "at": now, "exit_at": int(sig["exit_at"]) if sig.get("exit_at") else None}
             self.trades.append(rec)
             self._save()
         try:
@@ -520,6 +535,8 @@ class Trader:
         qty = size_order(s["amount"], s["leverage"], last, ins)
         sl, tp = make_levels(direction, last, sig["atr"], s["tp"], ins["tick"])
         self.set_leverage(symbol, s["leverage"])
+        if rec.get("exit_at") and rec["exit_at"] - self._now_ms() / 1000 < MIN_HOLD:
+            self._update(rec, exit_at=None)          # срок выхода почти настал: держим до стоп-лосса или тейк-профита
         link = self._link_id(sig["id"])
         self._update(rec, link_id=link, qty=plain(qty), sl=plain(sl), tp=plain(tp), entry=last,
                      amount=s["amount"], leverage=s["leverage"], order_sent=True)
@@ -530,6 +547,21 @@ class Trader:
             "tpTriggerBy": "LastPrice", "slTriggerBy": "LastPrice"})
         self._update(rec, status="open", order_id=res.get("orderId", ""), opened_ms=self._now_ms())
 
+    def _my_rows(self, t, rows, taken):
+        """Строки закрытого PnL, относящиеся к сделке t. Если сделку закрыл наш ордер выхода по времени, берём строки этого
+        ордера; иначе (стоп-лосс, тейк-профит, ручное закрытие) — строки по символу за время жизни сделки, кроме тех,
+        что уже принадлежат выходу другой нашей сделки."""
+        sym = [r for r in rows if r.get("symbol") == t["symbol"]]
+        if t.get("exit_order"):
+            exact = [r for r in sym if r.get("orderId") == t["exit_order"]]
+            if exact:
+                return exact
+        lo = t.get("opened_ms", 0) - 5000
+        hi = t["exit_ms"] + 90000 if t.get("exit_ms") else None
+        return [r for r in sym if int(_f(r.get("updatedTime"))) >= lo
+                and (hi is None or int(_f(r.get("updatedTime"))) <= hi)
+                and r.get("orderId") not in taken]
+
     def sync_closed(self):
         """Сверяет наши открытые сделки с биржей. Возвращает список сделок, закрывшихся с прошлой проверки."""
         with self.lock:
@@ -537,15 +569,16 @@ class Trader:
         if not opened:
             return []
         still = {p.get("symbol") for p in self.positions()}
-        gone = [t for t in opened if t["symbol"] not in still]
+        # «filled»: нашу позицию уже закрыл ордер выхода по времени, даже если по символу открылась новая сделка
+        gone = [t for t in opened if t["symbol"] not in still or t.get("exit_state") == "filled"]
         if not gone:
             return []
         rows = self.closed_pnl(max(0, min(t.get("opened_ms", 0) for t in gone) - 60000))
         now = self.clock()
         done = []
         for t in gone:
-            mine = [r for r in rows if r.get("symbol") == t["symbol"]
-                    and int(_f(r.get("updatedTime"))) >= t.get("opened_ms", 0) - 5000]
+            taken = {o.get("exit_order") for o in self.trades if o is not t and o.get("exit_order")}
+            mine = self._my_rows(t, rows, taken)
             if mine:
                 pnl = sum(_f(r.get("closedPnl")) for r in mine)
                 self._update(t, status="closed", pnl=round(pnl, 4), exit=_f(mine[0].get("avgExitPrice")),
@@ -559,6 +592,126 @@ class Trader:
                 else:
                     self._update(t, gone_at=first)
         return done
+
+    # ───────────── выход по времени ─────────────
+
+    @staticmethod
+    def _exit_link(rec):
+        """Номер ордера выхода: один и тот же при повторной отправке (биржа отклонит дубль), новый после отказа биржи."""
+        return "sbx-" + hashlib.sha1(f"{rec['id']}|{rec.get('exit_attempt', 0)}".encode()).hexdigest()[:23]
+
+    def due_exits(self, now):
+        """Открытые сделки, у которых наступил срок выхода по времени и выход ещё не завершён."""
+        with self.lock:
+            return [t for t in self.trades if t.get("status") == "open" and t.get("exit_at")
+                    and t["exit_at"] <= now and t.get("exit_state") not in EXIT_FINAL]
+
+    def close_due(self, now=None):
+        """Закрывает по времени сделки, у которых вышел срок (момент экспирации сигнала): рыночный ордер только на
+        закрытие (reduceOnly), на объём нашей сделки и в сторону, обратную её направлению. Чужие позиции и позиции
+        в другую сторону не трогает. Без запросов к бирже, пока ни у одной сделки срок не наступил.
+
+        Возвращает список событий: {"event": "sent" | "filled" | "gone" | "retry" | "failed" | "foreign", "trade": копия,
+        "reason": текст}. «retry» и «failed» — об ошибках связи или биржи, «foreign» — позицию закрывать нельзя."""
+        if not self.configured or not self.settings.get("time_exit"):
+            return []
+        now = self._now_ms() / 1000 if now is None else now
+        todo = self.due_exits(now)
+        if not todo:
+            return []
+        events = []
+        try:
+            pos = {p.get("symbol"): p for p in self.positions()}
+        except TradeError as e:
+            return [ev for ev in (self._exit_error(t, e, now) for t in todo) if ev]
+        for rec in todo:
+            try:
+                ev = self._exit_one(rec, pos.get(rec["symbol"]), now)
+            except (TradeError, Skip) as e:
+                ev = self._exit_error(rec, e, now)
+            if ev:
+                events.append(ev)
+        return events
+
+    def _exit_event(self, kind, rec, reason=""):
+        return {"event": kind, "trade": dict(rec), "reason": reason}
+
+    def _exit_one(self, rec, p, now):
+        state = rec.get("exit_state")
+        symbol = rec["symbol"]
+        if p is None:
+            # позиции нет: её закрыл стоп-лосс, тейк-профит, владелец вручную или уже наш ордер выхода
+            if state == "sent":
+                self._update(rec, exit_state="filled", exit_ms=self._now_ms())
+                return self._exit_event("filled", rec)
+            if rec.get("exit_link"):      # ордер выхода отправляли, а ответ потерялся: выясняем, исполнился ли он
+                try:
+                    o = self.find_order(symbol, rec["exit_link"])
+                except TradeError:
+                    o = None
+                if o and o.get("orderStatus") == "Filled":
+                    self._update(rec, exit_state="filled", exit_ms=self._now_ms(), exit_order=o.get("orderId", ""))
+                    return self._exit_event("filled", rec)
+            self._update(rec, exit_state="gone")
+            return self._exit_event("gone", rec)
+        if state == "sent":
+            o = self.find_order(symbol, rec.get("exit_link") or self._exit_link(rec))
+            st = o.get("orderStatus") if o else None
+            if st == "Filled":      # наш ордер исполнен, а позиция есть: значит это уже другая позиция
+                self._update(rec, exit_state="filled", exit_ms=self._now_ms())
+                return self._exit_event("filled", rec)
+            if st in ("Rejected", "Cancelled", "Deactivated") or o is None:
+                self._update(rec, exit_state=None, exit_attempt=rec.get("exit_attempt", 0) + 1)
+                raise TradeError(f"биржа не исполнила ордер выхода ({st or 'ордера нет'})")
+            raise TradeError("ордер выхода ещё не исполнен")
+        want = "Buy" if rec["dir"] == "BUY" else "Sell"
+        if p.get("side") != want:
+            self._update(rec, exit_state="foreign")
+            return self._exit_event("foreign", rec, f"по {symbol} сейчас позиция в другую сторону, не наша")
+        created = int(_f(p.get("createdTime")))
+        if created and rec.get("opened_ms") and created > rec["opened_ms"] + EXIT_ENTRY_SLACK:
+            self._update(rec, exit_state="foreign")
+            return self._exit_event("foreign", rec, f"по {symbol} сейчас более новая позиция, не наша")
+        qty = _dec(rec.get("qty") or "0")
+        if qty <= 0:
+            self._update(rec, exit_state="failed")
+            return self._exit_event("failed", rec, "в записи сделки нет объёма")
+        qty = min(qty, _dec(p.get("size")))
+        link = self._exit_link(rec)
+        self._update(rec, exit_link=link)
+        res = {}
+        try:
+            res = self._request("POST", "/v5/order/create", {
+                "category": "linear", "symbol": symbol, "side": "Sell" if rec["dir"] == "BUY" else "Buy",
+                "orderType": "Market", "qty": plain(qty), "reduceOnly": True, "positionIdx": 0, "orderLinkId": link})
+        except TradeError as e:
+            if e.code in (110017, 110034):    # похоже, позиция уже закрылась: проверяем, что её правда нет
+                if not any(q.get("symbol") == symbol for q in self.positions()):
+                    self._update(rec, exit_state="gone")
+                    return self._exit_event("gone", rec)
+                raise
+            if e.code != 110072:      # 110072: этот ордер уже отправляли (потерянный ответ) — считаем отправленным
+                raise
+        self._update(rec, exit_state="sent", exit_order=res.get("orderId", ""), exit_sent_at=int(now))
+        try:
+            o = self.find_order(symbol, link)
+        except TradeError:
+            o = None
+        if o and o.get("orderStatus") == "Filled":
+            self._update(rec, exit_state="filled", exit_ms=self._now_ms(), exit_order=o.get("orderId") or rec.get("exit_order", ""))
+            return self._exit_event("filled", rec)
+        return self._exit_event("sent", rec)
+
+    def _exit_error(self, rec, err, now):
+        """Не получилось закрыть по времени: повторяем на следующей проверке, владельца предупреждаем после нескольких
+        неудач, через EXIT_GIVE_UP секунд после срока сдаёмся (позиция остаётся со стоп-лоссом и тейк-профитом)."""
+        tries = rec.get("exit_tries", 0) + 1
+        if now - rec["exit_at"] > EXIT_GIVE_UP:
+            self._update(rec, exit_state="failed", exit_tries=tries)
+            return self._exit_event("failed", rec, str(err))
+        warn = tries >= EXIT_WARN_TRIES and not rec.get("exit_warned")
+        self._update(rec, exit_tries=tries, exit_warned=bool(rec.get("exit_warned") or warn))
+        return self._exit_event("retry", rec, str(err)) if warn else None
 
     def recent(self, n=5):
         with self.lock:

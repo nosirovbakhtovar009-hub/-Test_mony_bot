@@ -96,6 +96,8 @@ SIGNAL_MAX_DELAY = env_num("SIGNAL_MAX_DELAY", 90)      # авто-сигнал 
 RETRY_WAITS = (5, 5, 10, 15, 20)                        # паузы между повторами, если источник ещё не отдал новую свечу
 MTF_FILTER = env_num("MTF_FILTER", 1)                   # 1 — сигнал должен совпадать с трендом старшего таймфрейма
 RESULT_NOTIFY = env_num("RESULT_NOTIFY", 1)             # 1 — присылать в чат итог каждого сигнала после экспирации
+REMIND_SEC = env_num("REMIND_SEC", 60)                  # за сколько секунд до выхода напоминать о нём (0 — не напоминать)
+REMIND_TICK = 5                                         # как часто проверять, не пора ли напомнить, секунд
 CHART = env_num("CHART", 1)                             # 1 — присылать к сигналу картинку-график, 0 — только текст
 AUTO_REQUIRE_EDGE = env_num("AUTO_REQUIRE_EDGE", 1)     # 1 — не присылать авто-сигналы по парам, где история в минусе
 MIN_TRADES = 30                                         # меньше сделок на истории — вывод о точности не делаем
@@ -966,8 +968,9 @@ def help_text():
         "• /mode — максимум 6/6, только сильные сигналы или обычный режим\n"
         "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
         "• /demo — виртуальный демо-счёт Pocket Option: бот сам «ставит» по сигналам и считает баланс\n"
-        "• /journal — реальные результаты присланных сигналов"
-        + ("; итог каждого сигнала бот присылает сам после экспирации" if RESULT_NOTIFY else "") + "\n"
+        "• /journal — реальные результаты присланных сигналов, в том числе какая экспирация работает лучше"
+        + ("; итог каждого сигнала бот присылает сам после экспирации" if RESULT_NOTIFY else "")
+        + (f"; за {REMIND_SEC} с до выхода приходит напоминание" if REMIND_SEC > 0 and JOURNAL is not None else "") + "\n"
         "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
         "<b>Bybit</b> — вход, стоп-лосс и тейк-профиты (по ATR).\n"
         f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES} свечи). "
@@ -1159,7 +1162,8 @@ if trader is not None:
         TRADER_FILE, BYBIT_API_KEY, BYBIT_API_SECRET, bool(BYBIT_TESTNET), tz=TZ,
         defaults={"amount": env_num("TRADE_AMOUNT", 10, float), "leverage": env_num("TRADE_LEVERAGE", 1),
                   "max_positions": env_num("TRADE_MAX_POSITIONS", 3),
-                  "daily_loss": env_num("TRADE_DAILY_LOSS", 20, float), "tp": env_num("TRADE_TP", 2)})
+                  "daily_loss": env_num("TRADE_DAILY_LOSS", 20, float), "tp": env_num("TRADE_TP", 2),
+                  "time_exit": env_num("TRADE_TIME_EXIT", 1)})
 
 
 def journal_add(res, kind, chat=None):
@@ -1217,6 +1221,50 @@ def notify_results():
     return sent
 
 
+def format_reminders(items, now):
+    """Напоминание о скором выходе для одного чата: по строке на каждый сигнал, у которого срок выхода близко."""
+    lines = ["⏰ <b>Скоро выход</b>"]
+    for e in sorted(items, key=lambda e: (e["bar_t"] + (e["exp"] + 1) * int(e["tf"]) * 60, e["symbol"])):
+        due = e["bar_t"] + (e["exp"] + 1) * int(e["tf"]) * 60
+        lines.append(f"{'🟢' if e['dir'] == 'BUY' else '🔴'} <b>{escape(e['symbol'])}</b> {TF_LABEL.get(e['tf'], e['tf'])} · "
+                     f"{'вверх' if e['dir'] == 'BUY' else 'вниз'} {e['score']}/6 · вход ≈ {fmt_price(e['entry'])}\n"
+                     f"   экспирация в <b>{fmt_hms(due)}</b>, через {fmt_age(due - now)}")
+    lines += ["", "Итог пришлю сразу после проверки результата."]
+    return "\n".join(lines)
+
+
+def notify_reminders(now=None):
+    """Присылает чатам напоминание за REMIND_SEC секунд до момента выхода. Каждому чату по каждому сигналу — один раз.
+    Если отправить не удалось (нет связи), повторит на следующей проверке, пока окно не закрылось; заблокировавшего
+    бота или исчезнувший чат (400/403) пропускает. Возвращает число отправленных сообщений."""
+    if JOURNAL is None or REMIND_SEC <= 0:
+        return 0
+    now = time.time() if now is None else now
+    by_chat = {}
+    for chat, e in JOURNAL.pending_reminders(now, REMIND_SEC):
+        by_chat.setdefault(chat, []).append(e)
+    sent = 0
+    for chat, items in by_chat.items():
+        part = sorted(items, key=lambda e: e["sent_at"])[:RESULT_MAX_LINES]   # остальные уйдут на следующей проверке
+        res = send(chat, format_reminders(part, now))
+        if res.get("ok") or res.get("error_code") in (400, 403):
+            JOURNAL.mark_reminded([(chat, e["id"]) for e in part])
+            sent += bool(res.get("ok"))
+    return sent
+
+
+def reminder_loop():
+    """Каждые несколько секунд смотрит, не подходит ли срок выхода у отправленных сигналов, и напоминает о нём."""
+    while True:
+        try:
+            k = notify_reminders()
+            if k:
+                log.info("Напоминания о выходе отправлены: сообщений %d", k)
+        except Exception:
+            log.exception("Ошибка напоминаний о выходе")
+        time.sleep(REMIND_TICK)
+
+
 def journal_loop():
     """Раз в минуту проверяет сигналы, у которых прошла экспирация, записывает результат и присылает итоги в чат."""
     while True:
@@ -1226,6 +1274,10 @@ def journal_loop():
                 log.info("Журнал: проверено результатов: %d", n)
         except Exception:
             log.exception("Ошибка проверки журнала")
+        try:
+            JOURNAL.settle_horizons()
+        except Exception:
+            log.exception("Ошибка подсчёта исходов по срокам")
         try:
             k = notify_results()
             if k:
@@ -1462,6 +1514,36 @@ def _mmss(sec):
     return f"{sec // 60} мин {sec % 60} с"
 
 
+def horizon_lines(stats):
+    """Раздел /journal «какая экспирация лучше»: доля побед при выходе через 1, 2, 3… свечей по присланным сигналам.
+    Бот экспирацию сам не подбирает: на малой выборке «лучший срок» — это шум, поэтому до MIN_TRADES сигналов
+    выводов нет, а после — осторожное сравнение с безубытком."""
+    rows = [(h, edge(v)) for h, v in sorted(stats.items()) if sum(v[:2])]
+    if not rows:
+        return []
+    size = int(AUTO_TF)
+    n_max = max(e["n"] for _, e in rows)
+    lines = ["", "<b>⏱ Какая экспирация работает лучше</b> (исход тех же сигналов при выходе через N свечей)"]
+    for h, e in rows:
+        mark = " ◀ сейчас" if h == EXPIRY_CANDLES else ""
+        lines.append(f"• {h} св. ({h * size} мин): {e['rate']:.0f}% из {e['n']} "
+                     f"(интервал {e['lo']:.0f}–{e['hi']:.0f}%){mark}")
+    if n_max < MIN_TRADES:
+        lines.append(f"Сигналов с известным исходом пока {n_max}: для сравнения сроков нужно хотя бы {MIN_TRADES}. "
+                     f"Бот ничего не подбирает сам, экспирация остаётся {EXPIRY_CANDLES * size} мин "
+                     "(меняется в .env: EXPIRY_CANDLES).")
+        return lines
+    best = max(rows, key=lambda r: r[1]["rate"])
+    good = [h for h, e in rows if e["verdict"] == "good"]
+    if good:
+        lines.append(f"Выше безубытка даже по нижней границе интервала — сроки (в свечах): {', '.join(str(h) for h in good)}. "
+                     f"Лучшая доля побед у {best[0]} св. Но срок выбирают по тем же данным, на которых его оценивают, "
+                     "поэтому часть превосходства случайна: сначала проверьте его на новых сигналах.")
+    else:
+        lines.append("Ни у одного срока доля побед не доказана выше безубытка: разница между сроками пока в пределах случайности.")
+    return lines
+
+
 def format_journal():
     """Реальные результаты сигналов, которые бот присылал: общий итог, по рынкам, по силе, опоздание сигнала."""
     if JOURNAL is None:
@@ -1501,6 +1583,8 @@ def format_journal():
         lines += ["", "<b>По рынкам</b>"] + markets
     if strengths:
         lines += ["", "<b>По силе сигнала</b> (сильнее — точнее?)"] + strengths
+
+    lines += horizon_lines(JOURNAL.horizon_stats())
 
     delays = [e["delay"] for e in items if e.get("delay") is not None]
     if delays:
@@ -1595,6 +1679,18 @@ def today_line():
         return f"📅 Результат за сегодня получить не удалось: {escape(str(e))}"
 
 
+def exit_minutes():
+    """Через сколько минут после закрытия сигнальной свечи наступает выход по времени."""
+    return int(AUTO_TF) * EXPIRY_CANDLES
+
+
+def time_exit_line():
+    if TRADER.settings["time_exit"]:
+        return (f"⏱ Выход по времени: <b>включён</b> — если стоп-лосс и тейк-профит не сработали, позиция закрывается "
+                f"рыночным ордером в момент экспирации сигнала (через {exit_minutes()} мин после закрытия свечи)")
+    return "⏱ Выход по времени: выключен — позиция держится до стоп-лосса или тейк-профита"
+
+
 def trade_text():
     s = TRADER.settings
     on = TRADER.enabled
@@ -1609,7 +1705,7 @@ def trade_text():
         f"📊 Максимум открытых позиций: <b>{s['max_positions']}</b>",
         f"🛡 Дневной лимит убытка: <b>{s['daily_loss']:g} USDT</b> (потом автоторговля сама выключится)",
         f"🎯 Тейк-профит: <b>тейк {s['tp']}</b> ({trader.TP_ATR[s['tp']]:g} ATR), стоп-лосс {trader.SL_ATR:g} ATR",
-        "",
+        time_exit_line(), "",
         f"Торгует только по свежим авто-сигналам Bybit в текущем режиме ({MODES[MODE]['short']}: сила ≥ {MIN_SCORE}/6, "
         f"ADX ≥ {ADX_MIN:.0f}), пропуская пары, где история в минусе. Работает независимо от /auto. "
         "Стоп-лосс и тейк-профит стоят на бирже и сработают, даже если бот или телефон выключены.",
@@ -1630,6 +1726,7 @@ def trade_keyboard():
         [first],
         [btn("💵 Сумма", "trade:set:amt"), btn("⚙️ Плечо", "trade:set:lev"), btn("📊 Позиций", "trade:set:max")],
         [btn("🛡 Лимит убытка", "trade:set:loss"), btn("🎯 Тейк", "trade:set:tp")],
+        [btn("⏱ Выход по времени: " + ("✅ вкл" if TRADER.settings["time_exit"] else "выкл"), "trade:tx")],
         [btn("📋 Открытые позиции", "trade:pos"), btn("🔄 Обновить", "trade")],
         [btn("🔗 Подключение рынков", "link"), btn("🏠 Меню", "menu:main")],
     ]}
@@ -1659,7 +1756,10 @@ def confirm_text():
     return (f"⚠️ <b>Включить автоторговлю?</b>\n\nБот сам будет открывать сделки {where} по авто-сигналам:\n"
             f"• {s['amount']:g} USDT × плечо {s['leverage']} на сделку, до {s['max_positions']} позиций одновременно\n"
             f"• стоп-лосс {trader.SL_ATR:g} ATR и тейк-профит {trader.TP_ATR[s['tp']]:g} ATR ставятся на бирже вместе с ордером\n"
-            f"• при убытке {s['daily_loss']:g} USDT за день автоторговля выключится сама\n\n"
+            f"• при убытке {s['daily_loss']:g} USDT за день автоторговля выключится сама\n"
+            + ((f"• если стоп-лосс и тейк-профит не сработали, бот сам закроет позицию рыночным ордером через "
+                f"{exit_minutes()} мин после закрытия свечи (выход по времени)\n") if s["time_exit"] else "")
+            + "\n"
             "Доля выигрышных сигналов пока не доказана (журнал /journal ещё копит статистику). "
             "Вы можете потерять вложенные деньги.\n"
             "Выключить можно в любой момент; уже открытые позиции останутся со своими стоп-лоссом и тейк-профитом.")
@@ -1681,7 +1781,9 @@ def format_positions(rows):
                      f" · ×{escape(str(p.get('leverage', '?')))}")
         lines.append(f"   вход {fmt_price(_num(p.get('avgPrice')))} → сейчас {fmt_price(_num(p.get('markPrice')))} · "
                      f"{pnl:+.2f} USDT · 🛑 {fmt_price(sl) if sl else '—'} · 🎯 {fmt_price(tp) if tp else '—'}")
-    lines += ["", "Позиции закрываются по стоп-лоссу или тейк-профиту на бирже. Вручную закрыть можно в приложении Bybit."]
+    lines += ["", "Позиции закрываются по стоп-лоссу или тейк-профиту на бирже"
+              + (" либо ботом по времени (выход по времени включён)" if TRADER.settings["time_exit"] else "")
+              + ". Вручную закрыть можно в приложении Bybit."]
     return "\n".join(lines)
 
 
@@ -1692,7 +1794,9 @@ def format_trade_opened(rec):
             f"Вход по рынку ≈ {fmt_price(rec['entry'])} · объём {rec['qty']} "
             f"({rec['amount']:g} USDT × плечо {rec['leverage']})\n"
             f"🛑 Стоп-лосс: {rec['sl']}\n🎯 Тейк-профит: {rec['tp']}\n"
-            "Стоп-лосс и тейк-профит уже стоят на бирже.")
+            "Стоп-лосс и тейк-профит уже стоят на бирже."
+            + (f"\n⏱ Если они не сработают, бот закроет позицию по времени в {fmt_hms(rec['exit_at'])}."
+               if rec.get("exit_at") and TRADER is not None and TRADER.settings["time_exit"] else ""))
 
 
 def format_trade_closed(rec):
@@ -1700,11 +1804,13 @@ def format_trade_closed(rec):
     head = f"{'🟢 LONG' if buy else '🔴 SHORT'} <b>{escape(rec['symbol'])}</b>"
     pnl = rec.get("pnl")
     if pnl is None:
-        return f"🏁 <b>Сделка закрыта</b>\n{head}\nРезультат получить не удалось, смотрите в приложении Bybit."
+        by_time = "\n⏱ Закрыта ботом по времени." if rec.get("exit_state") == "filled" else ""
+        return f"🏁 <b>Сделка закрыта</b>\n{head}{by_time}\nРезультат получить не удалось, смотрите в приложении Bybit."
     icon, word = ("✅", "прибыль") if pnl > 0 else ("❌", "убыток") if pnl < 0 else ("➖", "ноль")
     out = f" → {fmt_price(rec['exit'])}" if rec.get("exit") else ""
+    by_time = "⏱ Закрыта ботом по времени (срок экспирации сигнала).\n" if rec.get("exit_state") == "filled" else ""
     return (f"{icon} <b>Сделка закрыта: {word} {pnl:+.2f} USDT</b>\n{head} · вход ≈ {fmt_price(rec['entry'])}{out}\n"
-            "Результат по данным Bybit (комиссии могут быть учтены не полностью).")
+            f"{by_time}Результат по данным Bybit (комиссии могут быть учтены не полностью).")
 
 
 def key_report(info):
@@ -1796,6 +1902,9 @@ def do_trade(chat_id, args=()):
     """Панель автоторговли; /trade amt 15 — своё значение настройки."""
     if not trade_gate(chat_id):
         return
+    if args and args[0].lower() in ("exit", "tx", "выход"):
+        do_trade_exit(chat_id, args[1] if len(args) > 1 else None)
+        return
     if args and args[0].lower() in TRADE_CHOICES:
         key = args[0].lower()
         if len(args) < 2:
@@ -1820,6 +1929,24 @@ def do_trade_set(chat_id, key, raw):
     show_trade(chat_id, note)
 
 
+def do_trade_exit(chat_id, raw=None):
+    """Выход по времени: без аргумента переключает, «/trade exit on|off» задаёт явно."""
+    try:
+        value = (not TRADER.settings["time_exit"]) if raw is None else TRADER.clean("time_exit", raw)
+    except ValueError:
+        send(chat_id, "⚠️ Напишите /trade exit on или /trade exit off.", trade_keyboard())
+        return
+    TRADER.set("time_exit", value)
+    log.info("Автоторговля: выход по времени %s (чат %s)", "включён" if value else "выключен", chat_id)
+    if value:
+        note = (f"✅ <b>Выход по времени включён.</b> Позиция, у которой стоп-лосс и тейк-профит не сработали, закроется "
+                f"рыночным ордером через {exit_minutes()} мин после закрытия сигнальной свечи. Касается и уже открытых "
+                "сделок, открытых этой версией бота.")
+    else:
+        note = "⏸ <b>Выход по времени выключен.</b> Позиции держатся до стоп-лосса или тейк-профита."
+    show_trade(chat_id, note)
+
+
 def do_trade_callback(chat_id, rest):
     if not trade_gate(chat_id):
         return
@@ -1833,6 +1960,8 @@ def do_trade_callback(chat_id, rest):
             do_trade_set(chat_id, key, parts[2])
         else:
             send(chat_id, choice_text(key), choice_keyboard(key))
+    elif action == "tx":
+        do_trade_exit(chat_id)
     elif action == "off":
         TRADER.set("enabled", False)
         log.info("Автоторговля выключена (чат %s)", chat_id)
@@ -1887,7 +2016,7 @@ def trade_signal(r):
     cd = r["cd"]
     return {"id": f"{r['symbol']}|{r['tf']}|{cd['t'][-1]}|{r['dir']}", "symbol": r["symbol"], "dir": r["dir"],
             "tf": r["tf"], "score": abs(r["ev"]["score"]), "price": cd["last"], "atr": r["ev"]["atr"],
-            "closed_at": r["closed_at"]}
+            "closed_at": r["closed_at"], "exit_at": r["closed_at"] + int(r["tf"]) * 60 * EXPIRY_CANDLES}
 
 
 def trade_candidates(results):
@@ -1945,23 +2074,63 @@ def check_daily_limit():
                      trade_keyboard())
 
 
+def handle_time_exits():
+    """Закрывает по времени сделки, у которых вышел срок, и сообщает владельцу только о проблемах: об успешном закрытии
+    он узнает из обычного сообщения «Сделка закрыта». Возвращает события trader.close_due."""
+    events = TRADER.close_due()
+    for ev in events:
+        t, kind = ev["trade"], ev["event"]
+        name = f"{'LONG' if t['dir'] == 'BUY' else 'SHORT'} {escape(t['symbol'])}"
+        why = escape(ev.get("reason", ""))
+        if kind == "retry":
+            notify_owner(f"⚠️ <b>Не получается закрыть по времени</b> {name}: {why}. Пробую ещё раз; "
+                         "стоп-лосс и тейк-профит на бирже на месте.")
+        elif kind == "failed":
+            notify_owner(f"🛑 <b>Не удалось закрыть по времени</b> {name}: {why}. Позиция осталась со стоп-лоссом и "
+                         "тейк-профитом на бирже. Закройте её вручную в приложении Bybit, если нужно.", trade_keyboard())
+        elif kind == "foreign":
+            notify_owner(f"ℹ️ <b>По времени не закрываю</b> {name}: {why}. Это могла быть ваша ручная сделка, поэтому бот её не трогает.")
+    return events
+
+
+def report_closed():
+    for t in TRADER.sync_closed():
+        notify_owner(format_trade_closed(t), trade_keyboard())
+
+
+TRADE_TICK = 5      # как часто trade_loop проверяет срок выхода по времени, секунд (к бирже ходит, только когда срок наступил)
+TRADE_SLOW = 60     # как часто trade_loop делает остальные проверки (закрытые сделки, дневной лимит), секунд
+
+
 def trade_loop():
-    """Раз в минуту: сообщает о закрытых сделках, следит за дневным лимитом убытка, предупреждает о неясных ордерах."""
+    """Каждые несколько секунд закрывает по времени сделки, у которых вышел срок; раз в минуту сообщает о закрытых
+    сделках, следит за дневным лимитом убытка и предупреждает о неясных ордерах."""
+    next_slow = 0.0
     while True:
+        now = time.time()
         try:
-            for t in TRADER.pop_unreported():
-                notify_owner(f"❓ <b>Неясно, открылась ли сделка</b> {escape(t['symbol'])}: {escape(t.get('reason', ''))}. "
-                             "Проверьте позиции в приложении Bybit.")
             if TRADER.configured:
-                for t in TRADER.sync_closed():
-                    notify_owner(format_trade_closed(t), trade_keyboard())
-                if TRADER.enabled:
-                    check_daily_limit()
+                if any(e["event"] in ("sent", "filled") for e in handle_time_exits()):
+                    next_slow = min(next_slow, now + 8)      # скоро спросить у биржи итог закрытой сделки
         except trader.TradeError as e:
-            log.warning("Автоторговля: %s", e)
+            log.warning("Автоторговля, выход по времени: %s", e)
         except Exception:
-            log.exception("Ошибка проверки автоторговли")
-        time.sleep(60)
+            log.exception("Ошибка выхода по времени")
+        if now >= next_slow:
+            try:
+                for t in TRADER.pop_unreported():
+                    notify_owner(f"❓ <b>Неясно, открылась ли сделка</b> {escape(t['symbol'])}: {escape(t.get('reason', ''))}. "
+                                 "Проверьте позиции в приложении Bybit.")
+                if TRADER.configured:
+                    report_closed()
+                    if TRADER.enabled:
+                        check_daily_limit()
+            except trader.TradeError as e:
+                log.warning("Автоторговля: %s", e)
+            except Exception:
+                log.exception("Ошибка проверки автоторговли")
+            next_slow = time.time() + TRADE_SLOW
+        time.sleep(TRADE_TICK)
 
 
 # ═════════════════════════ ВИРТУАЛЬНЫЙ ДЕМО-СЧЁТ ═════════════════════════
@@ -2271,6 +2440,7 @@ def do_auto(chat_id):
                       f"экспирации; запоздавший больше чем на {SIGNAL_MAX_DELAY} с не отправляю — вход по нему уже "
                       "неточный."
                       + (" Пары, где история статистически в минусе, пропускаю." if AUTO_REQUIRE_EDGE else "")
+                      + (f"\n⏰ За {REMIND_SEC} с до выхода пришлю напоминание." if REMIND_SEC > 0 and JOURNAL is not None else "")
                       + f"\nСледующая проверка: {fmt_hms(next_check_time())}."
                       + "\nПочему нет сигналов: /status. Выключить: /auto")
     else:
@@ -2483,6 +2653,8 @@ def main():
     threading.Thread(target=auto_loop, daemon=True).start()
     if JOURNAL is not None:
         threading.Thread(target=journal_loop, daemon=True).start()
+        if REMIND_SEC > 0:
+            threading.Thread(target=reminder_loop, daemon=True).start()
     start_trading()
     log.info("Бот @%s запущен. Откройте его в Telegram и нажмите /start. Остановить: Ctrl+C", username)
 
