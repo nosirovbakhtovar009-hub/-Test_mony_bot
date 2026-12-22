@@ -86,6 +86,9 @@ MIN_SCORE_STRONG = max(env_num("STRONG_MIN_SCORE", 5), MIN_SCORE_NORMAL)        
 ADX_MIN_STRONG = max(env_num("STRONG_ADX_MIN", 25, float), ADX_MIN_NORMAL)
 MIN_SCORE_MAX = 6                                       # режим «Максимум 6/6»: должны согласиться все 6 голосов
 ADX_MIN_MAX = max(env_num("MAX_ADX_MIN", 25, float), ADX_MIN_STRONG)
+ADX_MIN_CLEAN = max(env_num("CLEAN_ADX_MIN", 30, float), ADX_MIN_MAX)   # режим «Чистый» — «Максимум 6/6» и ещё строже
+CLEAN_BODY = 0.5                                        # «Чистый»: тело сигнальной свечи — не меньше этой доли её размаха
+CLEAN_STRETCH = 2.5                                     # «Чистый»: цена не дальше стольких ATR от EMA21 (не входить вдогонку)
 MIN_SCORE, ADX_MIN = MIN_SCORE_STRONG, ADX_MIN_STRONG   # действующие пороги: их меняет переключатель режима (set_mode)
 MODE = "strong"
 EXPIRY_CANDLES = env_num("EXPIRY_CANDLES", 3)           # экспирация Pocket Option, в свечах
@@ -124,6 +127,7 @@ TF_ALIASES = {
     "60": "60", "60m": "60", "60м": "60", "1h": "60", "1ч": "60", "h": "60", "ч": "60",
 }
 HTF_MAP = {"1": 15, "5": 60, "15": 60, "30": 120, "60": 240}   # таймфрейм → старший таймфрейм для подтверждения, минут
+HTF2_MAP = {"1": 5, "5": 15, "15": 30, "30": 60, "60": 120}    # второй, ближний старший таймфрейм (режим «Чистый»), минут
 YAHOO_TF = {"1": ("1m", "5d"), "5": ("5m", "1mo"), "15": ("15m", "1mo"), "30": ("30m", "1mo"), "60": ("60m", "3mo")}
 MAX_CANDLES = 1000
 CACHE_SEC = 20
@@ -144,17 +148,27 @@ log = logging.getLogger("signal_bot")
 # ═════════════════════════ РЕЖИМ СИГНАЛОВ ═════════════════════════
 
 MODES = {
+    "clean": {"title": "💎 Чистый (строже максимума)", "short": "чистый"},
     "max": {"title": "🔒 Максимум 6/6", "short": "максимум 6/6"},
     "strong": {"title": "🎯 Только сильные", "short": "только сильные"},
     "normal": {"title": "📈 Обычный", "short": "обычный"},
 }
-MODE_ALIASES = {"max": "max", "maximum": "max", "максимум": "max", "макс": "max", "6/6": "max",
+MODE_ALIASES = {"clean": "clean", "pure": "clean", "чистый": "clean", "чистые": "clean", "макс+": "clean", "max+": "clean",
+                "максимум+": "clean",
+                "max": "max", "maximum": "max", "максимум": "max", "макс": "max", "6/6": "max",
                 "strong": "strong", "strict": "strong", "сильные": "strong", "строгий": "strong",
                 "normal": "normal", "usual": "normal", "обычный": "normal", "обычные": "normal"}
 
 
+def six_vote_mode(mode):
+    """Режимы, где шестым голосует ADX/DI, а Боллинджер служит защитным фильтром (см. evaluate и check_filters)."""
+    return mode in ("max", "clean")
+
+
 def mode_limits(name):
     """Пороги режима: (минимальная сила сигнала из 6, минимальный ADX)."""
+    if name == "clean":
+        return MIN_SCORE_MAX, ADX_MIN_CLEAN
     if name == "max":
         return MIN_SCORE_MAX, ADX_MIN_MAX
     return (MIN_SCORE_STRONG, ADX_MIN_STRONG) if name == "strong" else (MIN_SCORE_NORMAL, ADX_MIN_NORMAL)
@@ -528,10 +542,11 @@ def resample(cd, htf_min):
     return order, [buckets[b] for b in order]
 
 
-def htf_trend(cd, tf):
+def htf_trend(cd, tf, htf=None):
     """Для каждой свечи — тренд старшего таймфрейма: +1 вверх, −1 вниз, 0 нет тренда, None мало данных.
-    Берутся только уже ЗАКРЫТЫЕ старшие свечи, поэтому «заглядывания в будущее» нет."""
-    htf = HTF_MAP[tf]
+    Берутся только уже ЗАКРЫТЫЕ старшие свечи, поэтому «заглядывания в будущее» нет.
+    htf — старший таймфрейм в минутах (по умолчанию HTF_MAP)."""
+    htf = htf or HTF_MAP[tf]
     keys, rows = resample(cd, htf)
     out = [None] * len(cd["t"])
     if not rows:
@@ -565,6 +580,7 @@ def compute(cd):
     bb_up, bb_lo = bollinger(c)
     pdi, mdi = dmi(h, l, c)
     return {
+        "o": cd["o"], "h": h, "l": l,
         "c": c, "ema9": ema(c, 9), "ema21": ema(c, 21), "ema50": ema(c, 50),
         "hist": hist, "rsi": rsi(c), "k": k, "d": d, "bb_up": bb_up, "bb_lo": bb_lo, "atr": atr(h, l, c),
         "adx": adx(h, l, c), "pdi": pdi, "mdi": mdi,
@@ -632,7 +648,7 @@ def evaluate(ind, i, mode=None):
         v, text = 0, "в зоне перекупленности" if k >= 80 else "в зоне перепроданности"
     votes.append(("Стохастик", v, f"{k:.0f} — {text}"))
 
-    if mode == "max":
+    if six_vote_mode(mode):
         # 6. ADX/DI: направление движения подтверждено и тренд не выдыхается
         a, a_prev = ind["adx"][i], ind["adx"][i - 1]
         p, q = ind["pdi"][i], ind["mdi"][i]
@@ -680,7 +696,7 @@ def check_filters(ind, i, d, tf):
             return False, "мало данных для ADX"
         if a < ADX_MIN:
             return False, f"боковик (ADX {a:.0f} < {ADX_MIN:.0f})"
-    if MODE == "max":   # Боллинджер в этом режиме не голосует, а защищает от входа «на излёте»
+    if six_vote_mode(MODE):   # Боллинджер в этом режиме не голосует, а защищает от входа «на излёте»
         c, up, lo = ind["c"][i], ind["bb_up"][i], ind["bb_lo"][i]
         if d == "BUY" and up is not None and c > up:
             return False, "цена выше верхней полосы Боллинджера — вход поздний, возможен откат"
@@ -695,6 +711,21 @@ def check_filters(ind, i, d, tf):
             if t == 0:
                 return False, f"старший таймфрейм ({name}) без чёткого тренда"
             return False, f"старший таймфрейм ({name}) идёт {'вверх' if t > 0 else 'вниз'} — против сигнала"
+    if MODE == "clean":   # «Чистый»: всё, что в «Максимуме», плюс три дополнительные проверки
+        want = 1 if d == "BUY" else -1
+        name2 = TF_LABEL.get(str(HTF2_MAP[tf]), f"{HTF2_MAP[tf] // 60}ч")
+        htf2 = ind.get("htf2")
+        t2 = htf2[i] if htf2 else None
+        if t2 is None:
+            return False, f"мало данных второго старшего таймфрейма ({name2})"
+        if t2 != want:
+            return False, f"второй старший таймфрейм ({name2}) не подтверждает сигнал"
+        o, hi, lo, c = ind["o"][i], ind["h"][i], ind["l"][i], ind["c"][i]
+        if hi - lo <= 0 or (c - o) * want < CLEAN_BODY * (hi - lo):
+            return False, "свеча сигнала слабая: закрылась не в сторону сигнала или тело меньше половины размаха"
+        a, e21 = ind["atr"][i], ind["ema21"][i]
+        if a and e21 is not None and abs(c - e21) > CLEAN_STRETCH * a:
+            return False, f"цена дальше {CLEAN_STRETCH:g} ATR от EMA21: вход вдогонку, возможен откат"
     return True, ""
 
 
@@ -702,6 +733,7 @@ def analyze(symbol, source, tf):
     cd = get_candles(symbol, source, tf)
     ind = compute(cd)
     ind["htf"] = htf_trend(cd, tf)
+    ind["htf2"] = htf_trend(cd, tf, HTF2_MAP[tf])   # нужен режиму «Чистый»; считаем всегда, чтобы смена режима ничего не ломала
     last = len(cd["c"]) - 1
     ev = evaluate(ind, last)
     if ev is None:
@@ -1029,7 +1061,7 @@ def help_text():
         "• /scan — найти самые сильные сигналы сейчас\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
-        "• /mode — максимум 6/6, только сильные сигналы или обычный режим\n"
+        "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
         "• /expiry — время экспирации: 5, 10, 15, 20 или 30 минут\n"
         "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
         "• /demo — виртуальный демо-счёт Pocket Option: бот сам «ставит» по сигналам и считает баланс\n"
@@ -1048,11 +1080,18 @@ def help_text():
 
 
 def mode_text():
+    sc_c, adx_c = mode_limits("clean")
     sc_m, adx_m = mode_limits("max")
     sc_s, adx_s = mode_limits("strong")
     sc_n, adx_n = mode_limits("normal")
     return ("🎚 <b>Режим сигналов</b>\n"
             f"Сейчас: <b>{MODES[MODE]['title']}</b> (сила ≥ {MIN_SCORE}/6, ADX ≥ {ADX_MIN:.0f})\n\n"
+            f"{MODES['clean']['title']}: всё, что в «Максимуме», но ADX ≥ {adx_c:.0f} и ещё три проверки: тренд "
+            "второго, ближнего старшего таймфрейма на стороне сигнала; сигнальная свеча закрылась в сторону сигнала "
+            f"с телом не меньше половины размаха; цена не дальше {CLEAN_STRETCH:g} ATR от EMA21 (не вход вдогонку). "
+            "Сигналов совсем мало, бывает несколько дней без единого. Это не «сигналы без ошибок»: ошибки "
+            "остаются, а каждая проверка — эвристика, точность не доказана. Сравнить режимы на деле можно в "
+            "/journal, раздел «По режимам».\n"
             f"{MODES['max']['title']}: согласны все {sc_m} голосов из {sc_m} и ADX ≥ {adx_m:.0f}. Шестым голосует "
             "не Боллинджер, а ADX/DI (тренд набирает силу, перевес на стороне сигнала); Боллинджер не даёт входить "
             "за краем канала. Сигналов совсем мало, бывают сутки без единого.\n"
@@ -1263,7 +1302,7 @@ def journal_add(res, kind, chat=None):
     if JOURNAL is None or res.get("stale") or res["dir"] == "WAIT":
         return
     try:
-        JOURNAL.add(res, kind, EXPIRY_CANDLES, chat=chat)
+        JOURNAL.add(res, kind, EXPIRY_CANDLES, chat=chat, extra={"mode": MODE})
     except Exception:
         log.exception("Не удалось записать сигнал в журнал")
 
@@ -1744,6 +1783,10 @@ def format_journal():
         lines += ["", "<b>По рынкам</b>"] + markets
     if strengths:
         lines += ["", "<b>По силе сигнала</b> (сильнее — точнее?)"] + strengths
+    known = [e for e in done if e.get("mode") in MODES]   # в каком режиме пришёл сигнал, записывается с этого обновления
+    if len({e["mode"] for e in known}) >= 2:
+        by_mode = [x for x in (_tally_line(MODES[k]["title"], [e for e in known if e["mode"] == k]) for k in MODES) if x]
+        lines += ["", "<b>По режимам сигналов</b> (строже — точнее? смотрите и на число сделок)"] + by_mode
 
     lines += horizon_lines(JOURNAL.horizon_stats())
 
