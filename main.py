@@ -168,14 +168,19 @@ def set_mode(name, persist=True):
     MODE = name
     MIN_SCORE, ADX_MIN = mode_limits(name)
     if persist:
-        tmp = SETTINGS_FILE + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"mode": name}, f)
-            os.replace(tmp, SETTINGS_FILE)
-        except OSError as e:
-            log.warning("Не удалось сохранить режим: %s", e)
+        save_settings()
     return True
+
+
+def save_settings():
+    """Сохраняет режим сигналов и срок экспирации в settings.json (чтобы они пережили перезапуск)."""
+    tmp = SETTINGS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"mode": MODE, "expiry": EXPIRY_CANDLES}, f)
+        os.replace(tmp, SETTINGS_FILE)
+    except OSError as e:
+        log.warning("Не удалось сохранить настройки: %s", e)
 
 
 def load_mode():
@@ -189,6 +194,60 @@ def load_mode():
 
 
 load_mode()
+
+
+# ═════════════════════════ ЭКСПИРАЦИЯ ═════════════════════════
+
+EXPIRY_CHOICES = (1, 2, 3, 4, 6)   # доступные сроки экспирации в свечах (для них же журнал считает статистику по срокам)
+
+
+def set_expiry(n, persist=True):
+    """Меняет срок экспирации (в свечах) сразу, без перезапуска; для следующих сигналов. Уже записанные в журнал
+    сигналы досчитываются по своему сроку. Возвращает False, если такого срока нет в EXPIRY_CHOICES."""
+    global EXPIRY_CANDLES
+    if n not in EXPIRY_CHOICES:
+        return False
+    EXPIRY_CANDLES = n
+    account = globals().get("PAPER")
+    if account is not None:
+        account.exp = n
+    if persist:
+        save_settings()
+    return True
+
+
+def load_expiry():
+    """Берёт сохранённый срок экспирации; если его нет или он неверен — остаётся значение EXPIRY_CANDLES из .env."""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            n = json.load(f).get("expiry")
+    except (FileNotFoundError, ValueError, OSError, AttributeError):
+        return
+    if isinstance(n, int) and not isinstance(n, bool):
+        set_expiry(n, persist=False)
+
+
+load_expiry()
+
+
+def candles_text(n):
+    """«1 свеча», «3 свечи», «5 свечей»."""
+    if n % 10 == 1 and n % 100 != 11:
+        word = "свеча"
+    elif n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        word = "свечи"
+    else:
+        word = "свечей"
+    return f"{n} {word}"
+
+
+def parse_expiry_minutes(text):
+    """Из «15», «15м», «15 мин» делает число свечей при таймфрейме авто-сигналов; None, если такого срока нет."""
+    m = re.fullmatch(r"(\d{1,3})\s*(?:м|мин|m|min)?", text.strip().lower())
+    if not m:
+        return None
+    minutes, tf = int(m.group(1)), int(AUTO_TF)
+    return minutes // tf if minutes % tf == 0 and minutes // tf in EXPIRY_CHOICES else None
 
 
 # ═════════════════════════ ДАННЫЕ ═════════════════════════
@@ -659,10 +718,11 @@ def analyze(symbol, source, tf):
     return res
 
 
-def backtest(res, expiry=EXPIRY_CANDLES, filtered=True):
+def backtest(res, expiry=None, filtered=True):
     """Прогоняет те же правила по истории: куда ушла цена через `expiry` свечей после сигнала.
     Сделки не накладываются друг на друга: пока идёт сделка, новые сигналы не берутся.
     Иначе одна и та же ситуация считалась бы несколько раз подряд и точность выглядела бы выше, чем есть."""
+    expiry = EXPIRY_CANDLES if expiry is None else expiry
     ind, c, tf = res["ind"], res["cd"]["c"], res["tf"]
     wins = losses = ties = 0
     i, end = 1, len(c) - expiry
@@ -898,7 +958,7 @@ def format_backtest(res):
     lines = [
         f"📈 <b>Проверка на истории · {sym} · {TF_LABEL[tf]}</b>",
         f"Период: последние {period} ({len(c)} свечей)",
-        f"Правило: сигнал при силе ≥ {MIN_SCORE}/6, итог через {EXPIRY_CANDLES} свечи "
+        f"Правило: сигнал при силе ≥ {MIN_SCORE}/6, итог через {candles_text(EXPIRY_CANDLES)} "
         f"({int(tf) * EXPIRY_CANDLES} мин). Сделки не накладываются друг на друга.", "",
         *backtest_block("Без фильтров", raw), "",
         *backtest_block("С фильтрами (" + ", ".join(on) + ")" if on else "С фильтрами (выключены)", flt), "",
@@ -966,6 +1026,7 @@ def help_text():
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — максимум 6/6, только сильные сигналы или обычный режим\n"
+        "• /expiry — время экспирации: 5, 10, 15, 20 или 30 минут\n"
         "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
         "• /demo — виртуальный демо-счёт Pocket Option: бот сам «ставит» по сигналам и считает баланс\n"
         "• /journal — реальные результаты присланных сигналов, в том числе какая экспирация работает лучше"
@@ -973,7 +1034,8 @@ def help_text():
         + (f"; за {REMIND_SEC} с до выхода приходит напоминание" if REMIND_SEC > 0 and JOURNAL is not None else "") + "\n"
         "• Таймфреймы: 1, 5, 15, 30, 60 минут\n\n"
         "<b>Bybit</b> — вход, стоп-лосс и тейк-профиты (по ATR).\n"
-        f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES} свечи). "
+        f"<b>Pocket Option</b> — направление ВВЕРХ/ВНИЗ и экспирация ({EXPIRY_CANDLES * int(AUTO_TF)} мин на "
+        f"{TF_LABEL[AUTO_TF]}, меняется кнопкой «⏱ Экспирация»). "
         "Крипто-сигналы подходят и для пар BTC/USD, ETH/USD на Pocket Option.\n\n"
         f"ℹ️ {OTC_TEXT}\n\n"
         "⚠️ Ни один бот не угадывает рынок всегда. Сигнал — подсказка, а не гарантия. "
@@ -1008,12 +1070,37 @@ def main_menu():
         [btn("🔍 Скан рынка", f"scan:{DEFAULT_TF}"), btn("🔔 Авто-сигналы", "auto")],
         [btn("🤖 Автоторговля", "trade"), btn("🔗 Подключение рынков", "link")],
         [btn("🎮 Демо-счёт Pocket Option", "paper")],
-        [btn("🎚 Режим сигналов", "mode"), btn("ℹ️ Помощь", "help")],
+        [btn("🎚 Режим сигналов", "mode"), btn("⏱ Экспирация", "expiry")],
+        [btn("ℹ️ Помощь", "help")],
     ]}
 
 
 def mode_keyboard():
     rows = [[btn(("✅ " if MODE == k else "") + v["title"], f"mode:{k}")] for k, v in MODES.items()]
+    rows.append([btn("🏠 Меню", "menu:main")])
+    return {"inline_keyboard": rows}
+
+
+def expiry_text():
+    tf = int(AUTO_TF)
+    return ("⏱ <b>Время экспирации</b>\n"
+            f"Сейчас: <b>{EXPIRY_CANDLES * tf} мин</b> ({candles_text(EXPIRY_CANDLES)} по {tf} мин, таймфрейм "
+            f"авто-сигналов {TF_LABEL[AUTO_TF]})\n\n"
+            "Через это время после закрытия сигнальной свечи бот считает итог сигнала: ставьте то же время в "
+            "Pocket Option. По нему же считаются время выхода в сигнале, напоминание «Скоро выход», итог в чате, "
+            "демо-счёт и закрытие сделки на Bybit по времени.\n"
+            "Срок хранится в свечах, поэтому на другом таймфрейме он другой: на 1м это столько же минут, сколько "
+            "свечей, на 15м каждая свеча по 15 минут.\n"
+            "Новый срок действует для следующих сигналов, уже присланные досчитаются по старому. "
+            "Настройка общая и сохраняется после перезапуска.\n\n"
+            "Какой срок выгоднее, неизвестно: смотрите раздел «Какая экспирация работает лучше» в /journal, "
+            "но выбирать по малой выборке нельзя. Команда: <code>/expiry 15</code> (минуты).")
+
+
+def expiry_keyboard():
+    tf = int(AUTO_TF)
+    btns = [btn(("✅ " if n == EXPIRY_CANDLES else "") + f"{n * tf} мин", f"exp:{n}") for n in EXPIRY_CHOICES]
+    rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
     rows.append([btn("🏠 Меню", "menu:main")])
     return {"inline_keyboard": rows}
 
@@ -1531,7 +1618,7 @@ def horizon_lines(stats):
     if n_max < MIN_TRADES:
         lines.append(f"Сигналов с известным исходом пока {n_max}: для сравнения сроков нужно хотя бы {MIN_TRADES}. "
                      f"Бот ничего не подбирает сам, экспирация остаётся {EXPIRY_CANDLES * size} мин "
-                     "(меняется в .env: EXPIRY_CANDLES).")
+                     "(меняется кнопкой «⏱ Экспирация» в меню или командой /expiry).")
         return lines
     best = max(rows, key=lambda r: r[1]["rate"])
     good = [h for h, e in rows if e["verdict"] == "good"]
@@ -2447,6 +2534,20 @@ def do_auto(chat_id):
         send(chat_id, "🔕 Авто-сигналы выключены. Включить снова: /auto")
 
 
+def do_expiry(chat_id, n=None):
+    """Показывает срок экспирации; если передан другой срок (в свечах) — сначала переключает на него.
+    Менять может владелец, а пока владелец не задан в .env — любой."""
+    if n is not None and n != EXPIRY_CANDLES:
+        if OWNER_ID and chat_id != OWNER_ID:
+            send(chat_id, "⚠️ Менять время экспирации может только владелец бота.\n\n" + expiry_text(), expiry_keyboard())
+            return
+        if set_expiry(n):
+            log.info("Экспирация: %d св. (%d мин), сменил чат %s", n, n * int(AUTO_TF), chat_id)
+            send(chat_id, f"✅ Экспирация: <b>{n * int(AUTO_TF)} мин</b>.\n\n" + expiry_text(), expiry_keyboard())
+            return
+    send(chat_id, expiry_text(), expiry_keyboard())
+
+
 def do_mode(chat_id, name=None):
     """Показывает режим сигналов; если передано имя другого режима — сначала переключает на него."""
     if name in MODES and name != MODE:
@@ -2491,6 +2592,13 @@ def handle_text(chat_id, text):
         send(chat_id, help_text(), main_menu())
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
+    elif cmd == "/expiry":
+        n = parse_expiry_minutes(" ".join(args)) if args else None
+        if args and n is None:
+            send(chat_id, "Такого срока нет. Напишите минуты: " + ", ".join(
+                f"<code>/expiry {k * int(AUTO_TF)}</code>" for k in EXPIRY_CHOICES) + ".", expiry_keyboard())
+        else:
+            do_expiry(chat_id, n)
     elif cmd == "/trade":
         do_trade(chat_id, args)
     elif cmd == "/link":
@@ -2542,6 +2650,10 @@ def handle_callback(chat_id, data):
         send(chat_id, help_text(), main_menu())
     elif kind == "mode":
         do_mode(chat_id, rest if rest in MODES else None)
+    elif kind == "expiry":
+        do_expiry(chat_id)
+    elif kind == "exp":
+        do_expiry(chat_id, int(rest) if rest.isdigit() and int(rest) in EXPIRY_CHOICES else None)
     elif kind == "trade":
         do_trade_callback(chat_id, rest)
     elif kind == "link":
@@ -2642,6 +2754,7 @@ def main():
         {"command": "backtest", "description": "Проверка на истории: /backtest EURUSD 1"},
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
         {"command": "mode", "description": "Режим: только сильные сигналы или обычный"},
+        {"command": "expiry", "description": "Время экспирации: 5, 10, 15 минут…"},
         {"command": "trade", "description": "Автоторговля на Bybit (для владельца)"},
         {"command": "demo", "description": "Виртуальный демо-счёт Pocket Option"},
         {"command": "link", "description": "Подключение рынков и ключей"},
