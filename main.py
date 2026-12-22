@@ -874,12 +874,16 @@ def timing_lines(res, now):
                 f"(свеча закрылась в {fmt_hms(closed)}, прошло {fmt_age(age)})",
                 f"🏁 <b>Экспирация: {fmt_hms(exp_at)}</b> ({mins} мин от закрытия свечи). "
                 "Если на Pocket Option есть экспирация по времени — выберите это время."]
+    next_close = closed + int(res["tf"]) * 60
+    while next_close <= now:
+        next_close += int(res["tf"]) * 60
+    nxt = f"Следующая свеча закроется в {fmt_hms(next_close)} — авто-сигнал (/auto) придёт сразу после неё."
     if now >= exp_at:
         return [f"⚠️ <b>Сигнал устарел:</b> свеча закрылась в {fmt_hms(closed)} ({fmt_age(age)} назад), "
-                f"экспирация {fmt_hms(exp_at)} уже прошла. Входить по нему не нужно."]
+                f"экспирация {fmt_hms(exp_at)} уже прошла. Входить по нему не нужно.", nxt]
     return [f"⚠️ <b>Сигналу уже {fmt_age(age)}</b> (свеча закрылась в {fmt_hms(closed)}): вход с опозданием, "
             "цена могла уйти от точки сигнала. Надёжнее дождаться следующего.",
-            f"🏁 Экспирация по плану: {fmt_hms(exp_at)}"]
+            f"🏁 Экспирация по плану: {fmt_hms(exp_at)}", nxt]
 
 
 def format_signal(res, now=None):
@@ -1414,6 +1418,29 @@ def scan(tf, pairs=None):
         return list(ex.map(job, pairs))
 
 
+def scan_parts(pending=None, boundary=None):
+    """Результаты проверки рынка по частям, в порядке готовности.
+
+    Проверка с контролем времени (boundary) делится на две независимые группы: Bybit (быстрый источник) и форекс
+    (Yahoo — медленнее и иногда сам запаздывает). Форекс запрашивается в фоне сразу, а сигналы по крипте уходят,
+    не дожидаясь его: раньше один медленный или зависший ответ Yahoo (таймаут до 15 с) задерживал вообще все
+    сигналы. Повторные запросы (pending) и проверка без boundary идут одним куском, как раньше."""
+    if pending is not None:
+        yield scan(AUTO_TF, pending)
+        return
+    if boundary is None:
+        yield scan(AUTO_TF)
+        return
+    crypto = [(s, "bybit") for s in CRYPTO_PAIRS]
+    forex = [(s, "yahoo") for s in FOREX_PAIRS]
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        later = ex.submit(scan, AUTO_TF, forex) if forex else None
+        if crypto:
+            yield scan(AUTO_TF, crypto)
+        if later is not None:
+            yield later.result()
+
+
 LAST_CYCLE = {}   # итоги последней проверки рынка для авто-сигналов — показывает команда /status
 
 
@@ -1442,10 +1469,13 @@ def auto_cycle(sent_state, subs, boundary=None):
     st = {"time": time.time(), "pairs": 0, "errors": 0, "closed": 0, "raw": 0, "live": 0,
           "sent": 0, "repeat": 0, "skipped_edge": 0, "late": 0, "behind": 0, "retries": 0,
           "boundary": boundary, "lag": None if boundary is None else max(0.0, time.time() - boundary),
+          "delays": [],   # сколько секунд после закрытия свечи дошёл каждый отправленный сигнал
           "error_text": ""}
     latest, pending, waits, dead = {}, None, list(RETRY_WAITS) if boundary is not None else [], set()
-    while True:
-        part = scan(AUTO_TF) if pending is None else scan(AUTO_TF, pending)
+
+    def handle(part):
+        """Разбирает результаты одной группы пар: торговля, демо-счёт, отправка подписчикам. Возвращает пары,
+        по которым источник ещё не отдал свечу, закрывшуюся на границе (их запросят повторно)."""
         for r in part:
             latest[r["symbol"]] = r
         results = [r for r in part if "error" not in r and not r["stale"]]
@@ -1498,7 +1528,14 @@ def auto_cycle(sent_state, subs, boundary=None):
                 if res.get("ok"):
                     state[r["symbol"]] = d   # запоминаем только доставленный сигнал: при сбое сети повторим в след. цикле
                     st["sent"] += 1
+                    st["delays"].append(max(0.0, time.time() - r["closed_at"]))
                     journal_add(r, "auto", chat)
+        return behind
+
+    while True:
+        behind = []
+        for part in scan_parts(pending, boundary):
+            behind += handle(part)
         if not behind or not waits:
             break
         # источник (чаще форекс) ещё не отдал свечу, закрывшуюся на границе: подождать и спросить только эти пары
@@ -1533,6 +1570,9 @@ def auto_loop():
                          "после закрытия свечи, повторов %d",
                          st["pairs"], st["errors"], st["closed"], st["raw"], st["live"],
                          st["sent"], st["repeat"], st["late"], st["skipped_edge"], st["lag"], st["retries"])
+                if st["delays"]:
+                    log.info("Авто: сигналы дошли через %.1f с после закрытия свечи (самый поздний — %.1f с)",
+                             sum(st["delays"]) / len(st["delays"]), max(st["delays"]))
                 if st["errors"]:
                     log.warning("Авто: не удалось получить данные: %s", st["error_text"])
                 if st["behind"]:
@@ -1571,6 +1611,10 @@ def format_status(chat_id):
     if st.get("lag") is not None:
         lines.append(f"• проверка стартовала через {st['lag']:.0f} с после закрытия свечи"
                      + (f", повторных запросов к источнику: {st['retries']}" if st.get("retries") else ""))
+    if st.get("delays"):
+        d = st["delays"]
+        lines.append(f"• сигналы дошли через {sum(d) / len(d):.0f} с после закрытия свечи"
+                     + (f" (самый поздний — {max(d):.0f} с)" if len(d) > 1 else ""))
     if st.get("late"):
         lines.append(f"• запоздавших сигналов (старше {SIGNAL_MAX_DELAY} с после закрытия свечи) не отправлено: {st['late']}")
     if st.get("behind"):
@@ -1631,6 +1675,36 @@ def horizon_lines(stats):
     return lines
 
 
+SPEED_LAST = 20   # по скольким последним авто-сигналам считается скорость
+
+
+def _sec_text(sec):
+    """«7 с» или «2 мин 27 с»."""
+    return f"{int(sec)} с" if sec < 60 else _mmss(sec)
+
+
+def speed_lines(items):
+    """Раздел /journal про скорость сигналов. Авто-сигналы и ручные проверки считаются порознь: ручная проверка
+    идёт от закрытия последней свечи до момента, когда вы нажали кнопку, — это минуты, и к скорости бота она не
+    относится. Раньше они усреднялись вместе, и казалось, что бот опаздывает на 2–3 минуты."""
+    def delays(kind):
+        return [e["delay"] for e in items if e.get("kind") == kind and e.get("delay") is not None]
+
+    auto, manual = delays("auto")[-SPEED_LAST:], delays("manual")
+    lines = [""]
+    if auto:
+        lines.append(f"⏱ <b>Скорость авто-сигналов</b> (последние {len(auto)}): в среднем {_sec_text(sum(auto) / len(auto))} "
+                     f"после закрытия свечи, самый поздний — {_sec_text(max(auto))}.")
+    else:
+        lines.append("⏱ Авто-сигналов в журнале пока нет, поэтому скорость бота ещё не измерена.")
+    if manual:
+        lines.append(f"Ручные проверки (кнопки «Сигнал» и «Скан») сюда не входят: они считаются от закрытия последней "
+                     f"свечи до вашего нажатия, в среднем {_sec_text(sum(manual) / len(manual))}. "
+                     "Поэтому для точного входа лучше ждать авто-сигнал.")
+    lines.append("Результат в журнале считается от закрытия свечи: если вы входили позже, у вас он мог быть другим.")
+    return lines
+
+
 def format_journal():
     """Реальные результаты сигналов, которые бот присылал: общий итог, по рынкам, по силе, опоздание сигнала."""
     if JOURNAL is None:
@@ -1673,11 +1747,7 @@ def format_journal():
 
     lines += horizon_lines(JOURNAL.horizon_stats())
 
-    delays = [e["delay"] for e in items if e.get("delay") is not None]
-    if delays:
-        lines += ["", f"⏱ Сигнал приходит в среднем через {_mmss(sum(delays) / len(delays))} после закрытия свечи "
-                      f"(максимум {_mmss(max(delays))}). Результат в журнале считается от закрытия свечи: "
-                      "если вы входили позже, у вас он мог быть другим."]
+    lines += speed_lines(items)
 
     icon = {"win": "✅", "loss": "❌", "tie": "➖", "void": "⚪", None: "⏳"}
     lines += ["", "<b>Последние сигналы</b>"]
