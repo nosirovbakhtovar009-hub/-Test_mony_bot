@@ -1155,6 +1155,7 @@ def help_text():
         "• /expiry — время экспирации: 5, 10, 15, 20 или 30 минут\n"
         "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
         "• /demo — виртуальный демо-счёт Pocket Option: бот сам «ставит» по сигналам и считает баланс\n"
+        "• /stats — результаты по парам и по часам суток\n"
         "• /journal — реальные результаты присланных сигналов, в том числе какая экспирация работает лучше"
         + ("; итог каждого сигнала бот присылает сам после экспирации" if RESULT_NOTIFY else "")
         + (f"; за {REMIND_SEC} с до выхода приходит напоминание" if REMIND_SEC > 0 and JOURNAL is not None else "") + "\n"
@@ -1921,6 +1922,39 @@ def format_journal():
                      f"{'вверх' if e['dir'] == 'BUY' else 'вниз'} {e['score']}/6")
     lines += ["", "<i>Прошлые результаты не гарантируют будущих. Выводы можно делать от ~30 проверенных сделок.</i>"]
     return "\n".join(lines)
+
+
+def format_breakdown():
+    """Результаты журнала по парам и по часам суток (без демо-счёта), с числом сделок."""
+    if JOURNAL is None:
+        return "📒 Журнал недоступен: рядом с main.py нет файла journal.py."
+    done = [e for e in JOURNAL.snapshot() if e["result"] in ("win", "loss", "tie") and e.get("kind") != "paper"]
+    if not done:
+        return "📊 <b>По парам и часам</b>\nПроверенных сигналов пока нет."
+
+    def row(title, items):
+        w, l, _ = _tally(items)
+        few = " ⚠️" if w + l < MIN_TRADES else ""
+        pct = f"{w / (w + l) * 100:.0f}%" if w + l else "—"
+        return f"• {title}: {pct} из {w + l}{few}"
+
+    pairs, hours = {}, {}
+    for e in done:
+        pairs.setdefault(e["symbol"], []).append(e)
+        hour = datetime.fromtimestamp(e["bar_t"] + int(e["tf"]) * 60, TZ).hour
+        hours.setdefault(hour, []).append(e)
+    lines = ["📊 <b>По парам и часам</b>", "Процент побед и число сделок (без ничьих).", "", "<b>По парам</b>"]
+    lines += [row(k, v) for k, v in sorted(pairs.items(), key=lambda x: (-len(x[1]), x[0]))]
+    lines += ["", f"<b>По часам</b> (UTC{TZ_OFFSET:+d}, время закрытия свечи сигнала)"]
+    lines += [row(f"{h:02d}:00–{h:02d}:59", hours[h]) for h in sorted(hours)]
+    lines += ["", f"⚠️ — меньше {MIN_TRADES} сделок, выводы делать нельзя.",
+              "<i>Строк много, поэтому часть будет выглядеть хорошо просто случайно. "
+              "Высокий процент в прошлом не обещает выигрыш дальше.</i>"]
+    return "\n".join(lines)
+
+
+def journal_keyboard():
+    return {"inline_keyboard": [[btn("📊 По парам и часам", "stats")]] + main_menu()["inline_keyboard"]}
 
 
 # ═════════════════════════ АВТОТОРГОВЛЯ ═════════════════════════
@@ -2879,7 +2913,9 @@ def handle_text(chat_id, text):
     elif cmd == "/status":
         send(chat_id, format_status(chat_id), main_menu())
     elif cmd == "/journal":
-        send(chat_id, format_journal(), main_menu())
+        send(chat_id, format_journal(), journal_keyboard())
+    elif cmd == "/stats":
+        send(chat_id, format_breakdown(), main_menu())
     elif cmd == "/signal":
         parsed = symbol_and_tf(chat_id, args, "Напишите пару и таймфрейм: <code>/signal BTCUSDT 5</code>")
         if parsed:
@@ -2940,6 +2976,8 @@ def handle_callback(chat_id, data):
         do_scan(chat_id, rest if rest in SIGNAL_TFS else DEFAULT_TF)
     elif kind == "auto":
         do_auto(chat_id)
+    elif kind == "stats":
+        send(chat_id, format_breakdown(), main_menu())
     elif kind == "help":
         send(chat_id, help_text(), main_menu())
 
@@ -3034,6 +3072,7 @@ def main():
         {"command": "myid", "description": "Узнать свой Telegram ID"},
         {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},
         {"command": "journal", "description": "Журнал: реальные результаты сигналов"},
+        {"command": "stats", "description": "Результаты по парам и часам"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()
