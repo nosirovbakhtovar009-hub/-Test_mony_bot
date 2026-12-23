@@ -24,6 +24,7 @@ log = logging.getLogger("trader")
 
 LIVE_URL = "https://api.bybit.com"
 TEST_URL = "https://api-testnet.bybit.com"
+DEMO_URL = "https://api-demo.bybit.com"    # «Демо-трейдинг» в приложении Bybit: виртуальные деньги, свои ключи
 RECV_WINDOW = "10000"          # на сколько мс запрос считается «свежим»; телефонные часы часто отстают
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) SignalBot/1.0"}
 
@@ -154,11 +155,14 @@ def describe_key(info):
 
 class Trader:
     def __init__(self, path, key="", secret="", testnet=False, defaults=None, session=None,
-                 clock=time.time, tz=timezone.utc):
+                 clock=time.time, tz=timezone.utc, demo=False):
         self.path = path
         self.key, self.secret = (key or "").strip(), (secret or "").strip()
-        self.testnet = bool(testnet)
-        self.base = TEST_URL if self.testnet else LIVE_URL
+        self.demo = bool(demo)
+        self.testnet = bool(testnet) and not self.demo
+        self.base = DEMO_URL if self.demo else TEST_URL if self.testnet else LIVE_URL
+        self.public_base = LIVE_URL if self.demo else self.base   # котировки для демо берутся с основной биржи
+        self.account = "demo" if self.demo else "testnet" if self.testnet else "real"
         self.http = session or requests.Session()
         self.clock, self.tz = clock, tz
         self.lock = threading.RLock()
@@ -240,6 +244,9 @@ class Trader:
                 self.settings[k] = self.clean(k, v)
             except (ValueError, KeyError):
                 pass
+        # Включали на другом счёте (демо ↔ реальный) — на новом сама не торгует, пока не включат заново
+        if data.get("account", "testnet" if self.testnet else "real") != self.account:
+            self.settings["enabled"] = False
         trades = data.get("trades")
         if isinstance(trades, list):
             self.trades = [t for t in trades if isinstance(t, dict) and "id" in t]
@@ -257,7 +264,7 @@ class Trader:
         tmp = self.path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
-                json.dump({"settings": self.settings, "trades": self.trades}, f, ensure_ascii=False)
+                json.dump({"account": self.account, "settings": self.settings, "trades": self.trades}, f, ensure_ascii=False)
             os.replace(tmp, self.path)
         except OSError as e:
             log.warning("Не удалось сохранить trader.json: %s", e)
@@ -294,14 +301,15 @@ class Trader:
     def _request(self, method, path, params=None, auth=True, retry=True):
         params = {k: v for k, v in (params or {}).items() if v is not None}
         headers = dict(UA)
+        base = self.base if auth else self.public_base
         if method == "GET":
             qs = urlencode(params)
-            url = self.base + path + ("?" + qs if qs else "")
+            url = base + path + ("?" + qs if qs else "")
             body = None
         else:
             qs = ""
             body = json.dumps(params, separators=(",", ":"))
-            url = self.base + path
+            url = base + path
             headers["Content-Type"] = "application/json"
         if auth:
             if not self.configured:
@@ -438,11 +446,12 @@ class Trader:
 
     def check_connection(self):
         """Проверка подключения для кнопки «Проверить»: словарь с результатами. Ошибки не бросает, а кладёт в 'error'."""
-        out = {"testnet": self.testnet, "configured": self.configured}
+        out = {"testnet": self.testnet, "demo": self.demo, "configured": self.configured}
         if not self.configured:
             return out
         try:
-            out["key"] = self.key_info()
+            if not self.demo:      # на демо-счёте Bybit нет запроса сведений о ключе
+                out["key"] = self.key_info()
             out["equity"], out["available"] = self.balance()
         except TradeError as e:
             out["error"] = str(e)

@@ -108,6 +108,7 @@ OWNER_ID = env_num("OWNER_ID", 0)                       # Telegram ID владе
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()  # ключ и секрет Bybit для автоторговли — только в .env, не в чат
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
 BYBIT_TESTNET = env_num("BYBIT_TESTNET", 0)             # 1 — тестовая сеть Bybit (виртуальные деньги)
+BYBIT_DEMO = env_num("BYBIT_DEMO", 0)                   # 1 — «Демо-трейдинг» Bybit (виртуальные деньги, ключи из демо-режима)
 PAPER_START = env_num("PAPER_START", 1000, float)       # виртуальный демо-счёт: стартовый баланс, $
 PAPER_STAKE = env_num("PAPER_STAKE", 10, float)         # виртуальный демо-счёт: ставка на сигнал, $
 
@@ -1409,7 +1410,7 @@ if paper is not None and journal is not None:
 TRADER = None
 if trader is not None:
     TRADER = trader.Trader(
-        TRADER_FILE, BYBIT_API_KEY, BYBIT_API_SECRET, bool(BYBIT_TESTNET), tz=TZ,
+        TRADER_FILE, BYBIT_API_KEY, BYBIT_API_SECRET, bool(BYBIT_TESTNET), tz=TZ, demo=bool(BYBIT_DEMO),
         defaults={"amount": env_num("TRADE_AMOUNT", 10, float), "leverage": env_num("TRADE_LEVERAGE", 1),
                   "max_positions": env_num("TRADE_MAX_POSITIONS", 3),
                   "daily_loss": env_num("TRADE_DAILY_LOSS", 20, float), "tp": env_num("TRADE_TP", 2),
@@ -2016,7 +2017,8 @@ def trade_text():
     on = TRADER.enabled
     lines = ["🤖 <b>Автоторговля · Bybit</b>",
              "Статус: " + ("✅ <b>ВКЛЮЧЕНА</b>" if on else "⏸ выключена"),
-             "Счёт: " + ("🧪 тестовая сеть (виртуальные деньги)" if TRADER.testnet else "💰 реальный"), ""]
+             "Счёт: " + ("🎮 демо Bybit (виртуальные деньги)" if TRADER.demo else
+                         "🧪 тестовая сеть (виртуальные деньги)" if TRADER.testnet else "💰 реальный"), ""]
     if not TRADER.configured:
         lines += ["⚠️ Ключи Bybit не заданы. Как подключить: /link", ""]
     lines += [
@@ -2072,7 +2074,8 @@ def choice_keyboard(key):
 
 def confirm_text():
     s = TRADER.settings
-    where = "на <b>ТЕСТОВОЙ сети</b> Bybit (виртуальные деньги)" if TRADER.testnet else "на <b>РЕАЛЬНОМ</b> счёте Bybit"
+    where = ("на <b>ДЕМО-счёте</b> Bybit (виртуальные деньги)" if TRADER.demo else
+             "на <b>ТЕСТОВОЙ сети</b> Bybit (виртуальные деньги)" if TRADER.testnet else "на <b>РЕАЛЬНОМ</b> счёте Bybit")
     return (f"⚠️ <b>Включить автоторговлю?</b>\n\nБот сам будет открывать сделки {where} по авто-сигналам:\n"
             f"• {s['amount']:g} USDT × плечо {s['leverage']} на сделку, до {s['max_positions']} позиций одновременно\n"
             f"• стоп-лосс {trader.SL_ATR:g} ATR и тейк-профит {trader.TP_ATR[s['tp']]:g} ATR ставятся на бирже вместе с ордером\n"
@@ -2136,11 +2139,14 @@ def format_trade_closed(rec):
 def key_report(info):
     """Текст проверки подключения Bybit для кнопки «Проверить»."""
     lines = ["🔌 <b>Проверка Bybit</b>",
-             "Счёт: " + ("🧪 тестовая сеть" if info["testnet"] else "💰 реальный")]
+             "Счёт: " + ("🎮 демо Bybit" if info.get("demo") else "🧪 тестовая сеть" if info["testnet"] else "💰 реальный")]
     if not info["configured"]:
         return "\n".join(lines + ["❌ Ключи не заданы: допишите BYBIT_API_KEY и BYBIT_API_SECRET в .env и перезапустите бота."])
     if info.get("error"):
         return "\n".join(lines + [f"❌ Не получилось: {escape(info['error'])}"])
+    if info.get("demo"):
+        return "\n".join(lines + ["✅ Связь с демо-счётом есть, ключ принят",
+                                  f"💰 Баланс USDT: капитал {info['equity']:.2f}, свободно {info['available']:.2f}"])
     k = info["key"]
     lines.append("✅ Связь с биржей есть, ключ принят")
     if k["read_only"]:
@@ -2175,7 +2181,7 @@ def link_text(chat_id):
         "🔗 <b>Подключение рынков</b>\n\n"
         "<b>Bybit</b> — сигналы и автоторговля\n"
         f"Ключ API: {'✅ найден в .env' if key_ok else '❌ не задан'}\n"
-        f"Счёт: {'🧪 тестовая сеть (BYBIT_TESTNET=1)' if BYBIT_TESTNET else '💰 реальный'}\n"
+        f"Счёт: {'🎮 демо (BYBIT_DEMO=1)' if BYBIT_DEMO else '🧪 тестовая сеть (BYBIT_TESTNET=1)' if BYBIT_TESTNET else '💰 реальный'}\n"
         f"Владелец бота: {owner}\n\n"
         "<b>Pocket Option</b> — только сигналы\n"
         "У Pocket Option нет официального API для торговли, поэтому бот там сделок не открывает: "
@@ -2186,6 +2192,8 @@ def link_text(chat_id):
         "3. В Termux откройте файл: <code>nano ~/bot/.env</code> и допишите строки:\n"
         "<code>BYBIT_API_KEY=ваш_ключ\nBYBIT_API_SECRET=ваш_секрет\nOWNER_ID=ваш_id</code>\n"
         "4. Перезапустите бота и нажмите «Проверить подключение».\n\n"
+        "<b>Демо-счёт Bybit (без настоящих денег)</b>: ключ создаётся внутри режима «Демо-трейдинг», "
+        "а в .env добавляется строка <code>BYBIT_DEMO=1</code>.\n\n"
         "Ключи вводите только в .env, никогда не присылайте их в чат: переписка остаётся у Telegram."
     )
 
@@ -2302,7 +2310,7 @@ def do_trade_callback(chat_id, rest):
             send(chat_id, "❌ Не включаю: у ключа нет права торговли.\n\n" + key_report(info), link_keyboard())
             return
         TRADER.set("enabled", True)
-        log.info("Автоторговля ВКЛЮЧЕНА (чат %s, %s)", chat_id, "testnet" if TRADER.testnet else "реальный счёт")
+        log.info("Автоторговля ВКЛЮЧЕНА (чат %s, %s)", chat_id, TRADER.account)
         note = "✅ <b>Автоторговля включена.</b> Новые сделки появятся по свежим сильным сигналам."
         if info["available"] < TRADER.settings["amount"]:
             note += (f"\n⚠️ Свободно {info['available']:.2f} USDT, а сумма сделки {TRADER.settings['amount']:g}: "
@@ -2717,7 +2725,7 @@ def start_trading():
         log.warning("Автоторговля выключена: в .env нет OWNER_ID или ключей Bybit")
     threading.Thread(target=trade_loop, daemon=True).start()
     if TRADER.enabled:
-        where = "тестовая сеть" if TRADER.testnet else "реальный счёт"
+        where = "демо Bybit" if TRADER.demo else "тестовая сеть" if TRADER.testnet else "реальный счёт"
         log.info("Автоторговля ВКЛЮЧЕНА (%s)", where)
         notify_owner(f"🤖 Бот запущен, <b>автоторговля включена</b> ({where}). Выключить: /trade", trade_keyboard())
 
