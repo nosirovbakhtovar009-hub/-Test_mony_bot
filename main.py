@@ -118,18 +118,29 @@ FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJ
 CRYPTO_BASES = {p[:-4] for p in CRYPTO_PAIRS} | {"ADA", "AVAX", "LINK", "DOT", "TRX", "BCH", "MATIC", "SHIB"}
 FX_CODES = {"EUR", "USD", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"}
 
-TF_LABEL = {"1": "1м", "5": "5м", "15": "15м", "30": "30м", "60": "1ч", "1440": "1д"}
-ANALYSIS = {"60": "🕐 Часовой анализ", "1440": "📅 Дневной анализ"}   # разовый разбор из меню, не сигналы для входа
-DEFAULT_TF = DEFAULT_TF if DEFAULT_TF in TF_LABEL else "5"
-AUTO_TF = AUTO_TF if AUTO_TF in TF_LABEL else "5"
+TF_LABEL = {"1": "1м", "5": "5м", "15": "15м", "30": "30м", "60": "1ч",
+            "3": "3м", "120": "2ч", "240": "4ч", "360": "6ч", "720": "12ч", "1440": "1д", "10080": "1нед", "43200": "1мес"}
+SIGNAL_TFS = ("1", "5", "15", "30", "60")   # на них работают сигналы, скан и авто; остальные — только разбор из меню
+ANALYSIS_TFS = ("1", "3", "5", "15", "30", "60", "120", "240", "360", "720", "1440", "10080", "43200")
+ANALYSIS = {tf: f"📊 Анализ {TF_LABEL[tf]}" for tf in ANALYSIS_TFS}
+ANALYSIS.update({"60": "🕐 Часовой анализ", "1440": "📅 Дневной анализ"})
+MONTH = "43200"
+DEFAULT_TF = DEFAULT_TF if DEFAULT_TF in SIGNAL_TFS else "5"
+AUTO_TF = AUTO_TF if AUTO_TF in SIGNAL_TFS else "5"
 TF_ALIASES = {
     "1": "1", "1m": "1", "1м": "1", "5": "5", "5m": "5", "5м": "5",
     "15": "15", "15m": "15", "15м": "15", "30": "30", "30m": "30", "30м": "30",
     "60": "60", "60m": "60", "60м": "60", "1h": "60", "1ч": "60", "h": "60", "ч": "60",
 }
-HTF_MAP = {"1": 15, "5": 60, "15": 60, "30": 120, "60": 240, "1440": 10080}   # таймфрейм → старший таймфрейм для подтверждения, минут
-HTF2_MAP = {"1": 5, "5": 15, "15": 30, "30": 60, "60": 120, "1440": 4320}    # второй, ближний старший таймфрейм (режим «Чистый»), минут
-YAHOO_TF = {"1": ("1m", "5d"), "5": ("5m", "1mo"), "15": ("15m", "1mo"), "30": ("30m", "1mo"), "60": ("60m", "3mo"), "1440": ("1d", "5y")}
+HTF_MAP = {"1": 15, "5": 60, "15": 60, "30": 120, "60": 240, "3": 15, "120": 480, "240": 1440,
+           "360": 1440, "720": 4320, "1440": 10080, "10080": 43200, "43200": None}   # таймфрейм → старший таймфрейм для подтверждения, минут
+HTF2_MAP = {"1": 5, "5": 15, "15": 30, "30": 60, "60": 120, "3": 5, "120": 240, "240": 720,
+            "360": 720, "720": 1440, "1440": 4320, "10080": 20160, "43200": None}    # второй, ближний старший таймфрейм (режим «Чистый»), минут
+YAHOO_TF = {"1": ("1m", "5d"), "5": ("5m", "1mo"), "15": ("15m", "1mo"), "30": ("30m", "1mo"), "60": ("60m", "3mo"), "1440": ("1d", "5y"),
+            "3": ("1m", "5d"), "120": ("60m", "1y"), "240": ("60m", "1y"), "360": ("60m", "1y"), "720": ("60m", "1y"),
+            "10080": ("1wk", "10y"), "43200": ("1mo", "max")}
+# у Yahoo нет таких свечей — склеиваем из более мелких (минут в новой свече)
+YAHOO_MERGE = {"3": 3, "120": 120, "240": 240, "360": 360, "720": 720}
 WEEK_MIN = 10080
 # Неделя начинается в понедельник (эпоха — четверг); 2 часа запаса: дневные свечи форекса Yahoo открываются в 23:00 UTC
 WEEK_SHIFT = 4 * 86400 - 2 * 3600
@@ -299,11 +310,32 @@ def drop_cache(symbol, tf):
         _cache.pop((symbol, tf), None)
 
 
+def candle_end(t, tf):
+    """Когда закроется свеча, открывшаяся в t. У месяца длина разная: это начало следующего месяца."""
+    if tf != MONTH:
+        return t + int(tf) * 60
+    d = datetime.fromtimestamp(t + 7200, timezone.utc)   # Yahoo открывает месяц в 23:00 UTC накануне
+    return int(datetime(d.year + d.month // 12, d.month % 12 + 1, 1, tzinfo=timezone.utc).timestamp())
+
+
+def merge_rows(rows, minutes):
+    """Склеивает строки (t, o, h, l, c) в свечи по `minutes` минут."""
+    size, out = minutes * 60, []
+    for t, o, h, l, c in rows:
+        start = t // size * size
+        if out and out[-1][0] == start:
+            x = out[-1]
+            out[-1] = (start, x[1], max(x[2], h), min(x[3], l), c)
+        else:
+            out.append((start, o, h, l, c))
+    return out
+
+
 def fetch_bybit(symbol, tf):
     try:
         r = requests.get(
             "https://api.bybit.com/v5/market/kline",
-            params={"category": "linear", "symbol": symbol, "interval": "D" if tf == "1440" else tf, "limit": MAX_CANDLES},
+            params={"category": "linear", "symbol": symbol, "interval": {"1440": "D", "10080": "W", "43200": "M"}.get(tf, tf), "limit": MAX_CANDLES},
             headers=UA, timeout=15,
         )
     except requests.RequestException as e:
@@ -320,18 +352,19 @@ def fetch_bybit(symbol, tf):
         raise DataError(f"Bybit: {msg}")
     rows = (data.get("result") or {}).get("list") or []
     rows = rows[::-1]  # Bybit отдаёт от новых к старым
-    if len(rows) < 80:
+    need = 55 if tf == MONTH else 80   # месячных свечей у крипты мало; EMA50 хватает и 55
+    if len(rows) < need:
         raise DataError("Bybit вернул слишком мало свечей для анализа.")
     last_price = float(rows[-1][4])
     # В анализ идут только ЗАКРЫТЫЕ свечи. Закрытость считаем по времени сервера Bybit (поле time в ответе), а не по
     # часам телефона: так сбой часов на пару секунд не превратит ещё идущую свечу в «закрытую». Если времени в ответе
     # нет, отбрасываем последнюю свечу, как раньше.
-    size, now = int(tf) * 60, (data.get("time") or 0) / 1000
+    now = (data.get("time") or 0) / 1000
     if abs(now - time.time()) < 3600:
-        rows = [x for x in rows if int(x[0]) // 1000 + size <= now]
+        rows = [x for x in rows if candle_end(int(x[0]) // 1000, tf) <= now]
     else:
         rows = rows[:-1]
-    if len(rows) < 80:
+    if len(rows) < need:
         raise DataError("Bybit вернул слишком мало закрытых свечей для анализа.")
     return {
         "t": [int(x[0]) // 1000 for x in rows],
@@ -368,14 +401,17 @@ def fetch_yahoo(symbol, tf):
                            q.get("low") or [], q.get("close") or [])
         if None not in row
     ]
-    if len(rows) < 80:
+    if tf in YAHOO_MERGE:
+        rows = merge_rows(rows, YAHOO_MERGE[tf])
+    need = 55 if tf == MONTH else 80
+    if len(rows) < need:
         raise DataError(f"Слишком мало данных по {symbol} для анализа.")
     last_price = (res.get("meta") or {}).get("regularMarketPrice") or rows[-1][4]
     # Берём только ЗАКРЫТЫЕ свечи: время открытия + длина свечи уже в прошлом. Yahoo иногда добавляет в конец
     # лишнюю строку с текущей ценой, поэтому «отбросить одну последнюю» недостаточно.
-    size, now = int(tf) * 60, time.time()
-    rows = [row for row in rows if row[0] + size <= now][-MAX_CANDLES:]
-    if len(rows) < 80:
+    now = time.time()
+    rows = [row for row in rows if candle_end(row[0], tf) <= now][-MAX_CANDLES:]
+    if len(rows) < need:
         raise DataError(f"Слишком мало закрытых свечей по {symbol} для анализа.")
     return {
         "t": [int(x[0]) for x in rows],
@@ -552,8 +588,10 @@ def htf_trend(cd, tf, htf=None):
     Берутся только уже ЗАКРЫТЫЕ старшие свечи, поэтому «заглядывания в будущее» нет.
     htf — старший таймфрейм в минутах (по умолчанию HTF_MAP)."""
     htf = htf or HTF_MAP[tf]
-    keys, rows = resample(cd, htf)
     out = [None] * len(cd["t"])
+    if not htf:   # у месяца старшего таймфрейма нет
+        return out
+    keys, rows = resample(cd, htf)
     if not rows:
         return out
     c = [r[3] for r in rows]
@@ -717,7 +755,7 @@ def check_filters(ind, i, d, tf):
             return False, "цена выше верхней полосы Боллинджера — вход поздний, возможен откат"
         if d == "SELL" and lo is not None and c < lo:
             return False, "цена ниже нижней полосы Боллинджера — вход поздний, возможен отскок"
-    if MTF_FILTER:
+    if MTF_FILTER and HTF_MAP[tf]:
         t = ind["htf"][i]
         name = tf_name(HTF_MAP[tf])
         if t is None:
@@ -728,13 +766,14 @@ def check_filters(ind, i, d, tf):
             return False, f"старший таймфрейм ({name}) идёт {'вверх' if t > 0 else 'вниз'} — против сигнала"
     if MODE == "clean":   # «Чистый»: всё, что в «Максимуме», плюс три дополнительные проверки
         want = 1 if d == "BUY" else -1
-        name2 = tf_name(HTF2_MAP[tf])
-        htf2 = ind.get("htf2")
-        t2 = htf2[i] if htf2 else None
-        if t2 is None:
-            return False, f"мало данных второго старшего таймфрейма ({name2})"
-        if t2 != want:
-            return False, f"второй старший таймфрейм ({name2}) не подтверждает сигнал"
+        if HTF2_MAP[tf]:
+            name2 = tf_name(HTF2_MAP[tf])
+            htf2 = ind.get("htf2")
+            t2 = htf2[i] if htf2 else None
+            if t2 is None:
+                return False, f"мало данных второго старшего таймфрейма ({name2})"
+            if t2 != want:
+                return False, f"второй старший таймфрейм ({name2}) не подтверждает сигнал"
         o, hi, lo, c = ind["o"][i], ind["h"][i], ind["l"][i], ind["c"][i]
         if hi - lo <= 0 or (c - o) * want < CLEAN_BODY * (hi - lo):
             return False, "свеча сигнала слабая: закрылась не в сторону сигнала или тело меньше половины размаха"
@@ -748,14 +787,14 @@ def analyze(symbol, source, tf):
     cd = get_candles(symbol, source, tf)
     ind = compute(cd)
     ind["htf"] = htf_trend(cd, tf)
-    ind["htf2"] = htf_trend(cd, tf, HTF2_MAP[tf])   # нужен режиму «Чистый»; считаем всегда, чтобы смена режима ничего не ломала
+    ind["htf2"] = htf_trend(cd, tf, HTF2_MAP[tf]) if HTF2_MAP[tf] else None   # нужен режиму «Чистый»; считаем всегда, чтобы смена режима ничего не ломала
     last = len(cd["c"]) - 1
     ev = evaluate(ind, last)
     if ev is None:
         raise DataError("Недостаточно данных для расчёта индикаторов.")
     raw = direction(ev["score"])
     ok, why = check_filters(ind, last, raw, tf)
-    closed_at = cd["t"][-1] + int(tf) * 60
+    closed_at = candle_end(cd["t"][-1], tf)
     stale = source == "yahoo" and time.time() - closed_at > max(3 * int(tf) * 60, 15 * 60)
     res = {"symbol": symbol, "source": source, "tf": tf, "cd": cd, "ind": ind, "ev": ev,
            "raw_dir": raw, "dir": raw if ok else "WAIT", "blocked": "" if ok else why,
@@ -992,16 +1031,15 @@ def format_analysis(res, now=None):
     """Часовой или дневной разбор пары с временем: когда закрылась свеча и до какого момента разбор актуален."""
     now = time.time() if now is None else now
     sym, tf, ev, d = res["symbol"], res["tf"], res["ev"], res["dir"]
-    size = int(tf) * 60
     src = "Bybit" if res["source"] == "bybit" else "Форекс"
     lines = [f"{ANALYSIS[tf]} · <b>{sym}</b> · {src}", f"🕒 Сейчас: {fmt_time(now)}",
              f"Свеча {TF_LABEL[tf]} закрылась: {fmt_time(res['closed_at'])}"]
     if res["stale"] or (res["source"] == "yahoo" and forex_weekend()):
         lines.append("⏸ Рынок форекс сейчас закрыт: это разбор по последним данным до паузы.")
     else:
-        nxt = res["closed_at"] + size
+        nxt = candle_end(res["closed_at"], tf)
         while nxt <= now:
-            nxt += size
+            nxt = candle_end(nxt, tf)
         lines.append(f"Актуально до: <b>{fmt_time(nxt)}</b> (закроется следующая свеча, потом нажмите «Обновить»)")
     lines += ["", f"💰 Цена: {fmt_price(res['cd']['last'])}"]
     if d == "WAIT":
@@ -1165,7 +1203,8 @@ def main_menu():
         [btn("🤖 Автоторговля", "trade"), btn("🔗 Подключение рынков", "link")],
         [btn("🎮 Демо-счёт Pocket Option", "paper")],
         [btn("🎚 Режим сигналов", "mode"), btn("⏱ Экспирация", "expiry")],
-        [btn(title, f"an:{tf}") for tf, title in ANALYSIS.items()],
+        [btn(ANALYSIS[tf], f"an:{tf}") for tf in ("60", "1440")],
+        [btn("📊 Все интервалы", "an:")],
         [btn("ℹ️ Помощь", "help")],
     ]}
 
@@ -1213,6 +1252,17 @@ def pairs_keyboard(pairs):
     return {"inline_keyboard": rows}
 
 
+def interval_rows(symbol=None, current=None):
+    """Кнопки интервалов по четыре в ряд; с парой — сразу разбор, без пары — дальше выбор пары."""
+    tail = f":{symbol}" if symbol else ""
+    btns = [btn(("✅ " if t == current else "") + TF_LABEL[t], f"an:{t}{tail}") for t in ANALYSIS_TFS]
+    return [btns[i:i + 4] for i in range(0, len(btns), 4)]
+
+
+def interval_keyboard():
+    return {"inline_keyboard": interval_rows() + [[btn("🏠 Меню", "menu:main")]]}
+
+
 def analysis_pairs_keyboard(tf):
     pairs = CRYPTO_PAIRS + FOREX_PAIRS
     rows = [[btn(p, f"an:{tf}:{p}") for p in pairs[i:i + 3]] for i in range(0, len(pairs), 3)]
@@ -1222,7 +1272,7 @@ def analysis_pairs_keyboard(tf):
 
 def analysis_keyboard(symbol, tf):
     return {"inline_keyboard": [
-        [btn(("• " if t == tf else "") + title, f"an:{t}:{symbol}") for t, title in ANALYSIS.items()],
+        *interval_rows(symbol, tf),
         [btn("🔄 Обновить", f"an:{tf}:{symbol}"), btn("Другая пара", f"an:{tf}")],
         [btn("🏠 Меню", "menu:main")],
     ]}
@@ -2863,6 +2913,9 @@ def handle_callback(chat_id, data):
         do_paper_callback(chat_id, rest)
     elif kind == "an":
         tf, _, raw = rest.partition(":")
+        if not tf:
+            send(chat_id, "📊 <b>Интервал анализа</b>\nВыберите:", interval_keyboard())
+            return
         if tf not in ANALYSIS:
             return
         symbol, source = resolve_symbol(raw) if raw else (None, None)
@@ -2873,10 +2926,10 @@ def handle_callback(chat_id, data):
     elif kind in ("sig", "bt"):
         symbol, _, tf = rest.partition(":")
         symbol, source = resolve_symbol(symbol)
-        if source and tf in TF_LABEL and tf != "1440":
+        if source and tf in SIGNAL_TFS:
             (do_signal if kind == "sig" else do_backtest)(chat_id, symbol, source, tf)
     elif kind == "scan":
-        do_scan(chat_id, rest if rest in TF_LABEL and rest != "1440" else DEFAULT_TF)
+        do_scan(chat_id, rest if rest in SIGNAL_TFS else DEFAULT_TF)
     elif kind == "auto":
         do_auto(chat_id)
     elif kind == "help":

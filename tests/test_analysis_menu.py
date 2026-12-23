@@ -17,7 +17,7 @@ m.tg_photo = lambda c, png, t, k=None: OUT.append((t, k, png)) or {"ok": True}
 m.typing = lambda c: None
 
 def candles(tf):
-    size, n = int(tf) * 60, 600
+    size, n = int(tf) * 60, 600 if tf != "43200" else 90
     end = int(time.time()) // size * size
     rnd, p, rows = random.Random(1), 100.0, []
     for i in range(n):
@@ -43,6 +43,16 @@ for tf, title in (("60", "Часовой анализ"), ("1440", "Дневно�
 check("в журнал не пишется", not m.JOURNAL.entries)
 OUT.clear(); m.handle_text(1, "/day btc")
 check("/day btc", "Дневной анализ" in OUT[0][0])
+OUT.clear(); m.handle_callback(1, "an:")
+check("сетка всех интервалов", all(f"'an:{t}'" in str(OUT[-1][1]) for t in m.ANALYSIS_TFS))
+for tf in m.ANALYSIS_TFS:
+    for sym in ("BTCUSDT", "EURUSD"):
+        OUT.clear(); m.handle_callback(1, f"an:{tf}:{sym}")
+        check(f"интервал {m.TF_LABEL[tf]} {sym}", OUT and m.TF_LABEL[tf] in OUT[0][0] and OUT[0][2] is not None, OUT)
+utc = lambda *a: int(m.datetime(*a, tzinfo=m.timezone.utc).timestamp())
+check("конец месяца", m.candle_end(utc(2026, 12, 1), "43200") == utc(2027, 1, 1)
+      and m.candle_end(utc(2026, 1, 31, 23), "43200") == utc(2026, 3, 1))
+check("склейка в 4ч", m.merge_rows([(0, 1, 2, 0, 1), (3600, 1, 5, 1, 4), (14400, 4, 4, 3, 3)], 240) == [(0, 1, 5, 0, 4), (14400, 4, 4, 3, 3)])
 monday = 1798416000   # понедельник 28.12.2026 00:00 UTC
 cd = {k: [] for k in "tohlc"}
 for i in range(-7, 14):
