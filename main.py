@@ -118,7 +118,8 @@ FOREX_PAIRS = ["EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "EURJ
 CRYPTO_BASES = {p[:-4] for p in CRYPTO_PAIRS} | {"ADA", "AVAX", "LINK", "DOT", "TRX", "BCH", "MATIC", "SHIB"}
 FX_CODES = {"EUR", "USD", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"}
 
-TF_LABEL = {"1": "1м", "5": "5м", "15": "15м", "30": "30м", "60": "1ч"}
+TF_LABEL = {"1": "1м", "5": "5м", "15": "15м", "30": "30м", "60": "1ч", "1440": "1д"}
+ANALYSIS = {"60": "🕐 Часовой анализ", "1440": "📅 Дневной анализ"}   # разовый разбор из меню, не сигналы для входа
 DEFAULT_TF = DEFAULT_TF if DEFAULT_TF in TF_LABEL else "5"
 AUTO_TF = AUTO_TF if AUTO_TF in TF_LABEL else "5"
 TF_ALIASES = {
@@ -126,9 +127,12 @@ TF_ALIASES = {
     "15": "15", "15m": "15", "15м": "15", "30": "30", "30m": "30", "30м": "30",
     "60": "60", "60m": "60", "60м": "60", "1h": "60", "1ч": "60", "h": "60", "ч": "60",
 }
-HTF_MAP = {"1": 15, "5": 60, "15": 60, "30": 120, "60": 240}   # таймфрейм → старший таймфрейм для подтверждения, минут
-HTF2_MAP = {"1": 5, "5": 15, "15": 30, "30": 60, "60": 120}    # второй, ближний старший таймфрейм (режим «Чистый»), минут
-YAHOO_TF = {"1": ("1m", "5d"), "5": ("5m", "1mo"), "15": ("15m", "1mo"), "30": ("30m", "1mo"), "60": ("60m", "3mo")}
+HTF_MAP = {"1": 15, "5": 60, "15": 60, "30": 120, "60": 240, "1440": 10080}   # таймфрейм → старший таймфрейм для подтверждения, минут
+HTF2_MAP = {"1": 5, "5": 15, "15": 30, "30": 60, "60": 120, "1440": 4320}    # второй, ближний старший таймфрейм (режим «Чистый»), минут
+YAHOO_TF = {"1": ("1m", "5d"), "5": ("5m", "1mo"), "15": ("15m", "1mo"), "30": ("30m", "1mo"), "60": ("60m", "3mo"), "1440": ("1d", "5y")}
+WEEK_MIN = 10080
+# Неделя начинается в понедельник (эпоха — четверг); 2 часа запаса: дневные свечи форекса Yahoo открываются в 23:00 UTC
+WEEK_SHIFT = 4 * 86400 - 2 * 3600
 MAX_CANDLES = 1000
 CACHE_SEC = 20
 
@@ -299,7 +303,7 @@ def fetch_bybit(symbol, tf):
     try:
         r = requests.get(
             "https://api.bybit.com/v5/market/kline",
-            params={"category": "linear", "symbol": symbol, "interval": tf, "limit": MAX_CANDLES},
+            params={"category": "linear", "symbol": symbol, "interval": "D" if tf == "1440" else tf, "limit": MAX_CANDLES},
             headers=UA, timeout=15,
         )
     except requests.RequestException as e:
@@ -529,9 +533,10 @@ def resample(cd, htf_min):
     """Склеивает свечи в более крупные. Возвращает номера корзин и свечи [open, high, low, close].
     Первая корзина отбрасывается: данные начинаются где-то посередине, и она неполная."""
     size = htf_min * 60
+    shift = WEEK_SHIFT if htf_min == WEEK_MIN else 0
     buckets, order = {}, []
     for t, o, hi, lo, cl in zip(cd["t"], cd["o"], cd["h"], cd["l"], cd["c"]):
-        b = t // size
+        b = (t - shift) // size
         if b not in buckets:
             buckets[b] = [o, hi, lo, cl]
             order.append(b)
@@ -564,8 +569,9 @@ def htf_trend(cd, tf, htf=None):
         else:
             trend.append(0)
     size, tf_sec = htf * 60, int(tf) * 60
+    shift = WEEK_SHIFT if htf == WEEK_MIN else 0
     for i, t in enumerate(cd["t"]):
-        j = bisect_right(keys, (t + tf_sec) // size - 1) - 1   # последняя закрытая к моменту закрытия свечи i
+        j = bisect_right(keys, (t + tf_sec - shift) // size - 1) - 1   # последняя закрытая к моменту закрытия свечи i
         out[i] = trend[j] if j >= 0 else None
     return out
 
@@ -684,6 +690,15 @@ def direction(score):
     return "WAIT"
 
 
+def tf_name(minutes):
+    """Название таймфрейма для текстов: 15м, 4ч, 3д, 1нед."""
+    if str(minutes) in TF_LABEL:
+        return TF_LABEL[str(minutes)]
+    if minutes == WEEK_MIN:
+        return "1нед"
+    return f"{minutes // 1440}д" if minutes >= 1440 else f"{minutes // 60}ч"
+
+
 def check_filters(ind, i, d, tf):
     """Фильтры точности. Возвращает (пропустить?, причина отказа).
     1) ADX: в боковике индикаторы тренда дают много ложных сигналов.
@@ -704,7 +719,7 @@ def check_filters(ind, i, d, tf):
             return False, "цена ниже нижней полосы Боллинджера — вход поздний, возможен отскок"
     if MTF_FILTER:
         t = ind["htf"][i]
-        name = TF_LABEL.get(str(HTF_MAP[tf]), f"{HTF_MAP[tf] // 60}ч")
+        name = tf_name(HTF_MAP[tf])
         if t is None:
             return False, "мало данных старшего таймфрейма"
         if t != (1 if d == "BUY" else -1):
@@ -713,7 +728,7 @@ def check_filters(ind, i, d, tf):
             return False, f"старший таймфрейм ({name}) идёт {'вверх' if t > 0 else 'вниз'} — против сигнала"
     if MODE == "clean":   # «Чистый»: всё, что в «Максимуме», плюс три дополнительные проверки
         want = 1 if d == "BUY" else -1
-        name2 = TF_LABEL.get(str(HTF2_MAP[tf]), f"{HTF2_MAP[tf] // 60}ч")
+        name2 = tf_name(HTF2_MAP[tf])
         htf2 = ind.get("htf2")
         t2 = htf2[i] if htf2 else None
         if t2 is None:
@@ -973,6 +988,41 @@ def format_signal(res, now=None):
     return "\n".join(lines)
 
 
+def format_analysis(res, now=None):
+    """Часовой или дневной разбор пары с временем: когда закрылась свеча и до какого момента разбор актуален."""
+    now = time.time() if now is None else now
+    sym, tf, ev, d = res["symbol"], res["tf"], res["ev"], res["dir"]
+    size = int(tf) * 60
+    src = "Bybit" if res["source"] == "bybit" else "Форекс"
+    lines = [f"{ANALYSIS[tf]} · <b>{sym}</b> · {src}", f"🕒 Сейчас: {fmt_time(now)}",
+             f"Свеча {TF_LABEL[tf]} закрылась: {fmt_time(res['closed_at'])}"]
+    if res["stale"] or (res["source"] == "yahoo" and forex_weekend()):
+        lines.append("⏸ Рынок форекс сейчас закрыт: это разбор по последним данным до паузы.")
+    else:
+        nxt = res["closed_at"] + size
+        while nxt <= now:
+            nxt += size
+        lines.append(f"Актуально до: <b>{fmt_time(nxt)}</b> (закроется следующая свеча, потом нажмите «Обновить»)")
+    lines += ["", f"💰 Цена: {fmt_price(res['cd']['last'])}"]
+    if d == "WAIT":
+        lines.append(f"⚪ Вывод: <b>ждать</b> (счёт {ev['score']:+d} из 6)")
+        if res.get("blocked"):
+            lines.append(f"🚫 {escape(res['blocked'])}")
+    else:
+        word = "вверх (покупка)" if d == "BUY" else "вниз (продажа)"
+        lines.append(f"{DIR_ICON[d]} Вывод: <b>{word}</b>, сила {abs(ev['score'])}/6")
+        lv = trade_levels(res)
+        if lv:
+            lines += [f"🛑 Стоп-лосс: {fmt_price(lv['sl'])}", f"🎯 Тейк 1: {fmt_price(lv['tp1'])}",
+                      f"🎯 Тейк 2: {fmt_price(lv['tp2'])}"]
+        if res.get("edge"):
+            lines += ["", edge_line(res["edge"]) + f" (итог через {candles_text(EXPIRY_CANDLES)})"]
+    lines += ["", "<b>Индикаторы</b>"]
+    lines += [f"{VOTE_ICON[v]} {name}: {text}" for name, v, text in ev["votes"]]
+    lines += ["", "<i>Это разбор тренда, а не гарантия. В /journal он не записывается.</i>"]
+    return "\n".join(lines)
+
+
 def backtest_block(title, bt):
     wins, losses, ties = bt
     if wins + losses == 0:
@@ -1059,6 +1109,7 @@ def help_text():
         "<b>Как пользоваться</b>\n"
         "• Кнопки ниже или просто напишите пару: <code>BTCUSDT</code>, <code>EURUSD 1</code>, <code>eth 15</code>\n"
         "• /scan — найти самые сильные сигналы сейчас\n"
+        "• /hour и /day — часовой и дневной анализ пары с временем\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
@@ -1114,6 +1165,7 @@ def main_menu():
         [btn("🤖 Автоторговля", "trade"), btn("🔗 Подключение рынков", "link")],
         [btn("🎮 Демо-счёт Pocket Option", "paper")],
         [btn("🎚 Режим сигналов", "mode"), btn("⏱ Экспирация", "expiry")],
+        [btn(title, f"an:{tf}") for tf, title in ANALYSIS.items()],
         [btn("ℹ️ Помощь", "help")],
     ]}
 
@@ -1159,6 +1211,21 @@ def pairs_keyboard(pairs):
         rows.append(row)
     rows.append([btn("🏠 Меню", "menu:main")])
     return {"inline_keyboard": rows}
+
+
+def analysis_pairs_keyboard(tf):
+    pairs = CRYPTO_PAIRS + FOREX_PAIRS
+    rows = [[btn(p, f"an:{tf}:{p}") for p in pairs[i:i + 3]] for i in range(0, len(pairs), 3)]
+    rows.append([btn("🏠 Меню", "menu:main")])
+    return {"inline_keyboard": rows}
+
+
+def analysis_keyboard(symbol, tf):
+    return {"inline_keyboard": [
+        [btn(("• " if t == tf else "") + title, f"an:{t}:{symbol}") for t, title in ANALYSIS.items()],
+        [btn("🔄 Обновить", f"an:{tf}:{symbol}"), btn("Другая пара", f"an:{tf}")],
+        [btn("🏠 Меню", "menu:main")],
+    ]}
 
 
 def signal_keyboard(symbol, tf):
@@ -1222,12 +1289,12 @@ def tg_photo(chat_id, png, caption, keyboard=None):
         return {"ok": False, "description": f"нет связи с Telegram ({e.__class__.__name__})"}
 
 
-def make_chart(res):
+def make_chart(res, expiry=None):
     """PNG-график к сигналу или None (картинки выключены, форекс закрыт, не получилось нарисовать)."""
     if not CHART or chart is None or res.get("stale"):
         return None
     try:
-        return chart.render(res, fmt_price, TZ_OFFSET, EXPIRY_CANDLES, trade_levels(res))
+        return chart.render(res, fmt_price, TZ_OFFSET, EXPIRY_CANDLES if expiry is None else expiry, trade_levels(res))
     except Exception:
         log.exception("Не удалось нарисовать график %s", res.get("symbol"))
         return None
@@ -1237,7 +1304,10 @@ def send_signal(chat_id, res, keyboard, prefix=""):
     """Отправляет сигнал: график с подписью и кнопками. Если картинки нет или не ушла — обычным текстом,
     так что сигнал не теряется. Возвращает ответ Telegram на последнюю отправку."""
     text = prefix + format_signal(res)
-    png = make_chart(res)
+    return send_with_chart(chat_id, text, make_chart(res), keyboard)
+
+
+def send_with_chart(chat_id, text, png, keyboard):
     if png is None:
         return send(chat_id, text, keyboard)
     plain = unescape(re.sub(r"<[^>]*>", "", text))
@@ -2616,6 +2686,17 @@ def do_signal(chat_id, symbol, source, tf):
         journal_add(res, "manual", chat_id)
 
 
+def do_analysis(chat_id, symbol, source, tf):
+    typing(chat_id)
+    try:
+        res = analyze(symbol, source, tf)
+    except DataError as e:
+        send(chat_id, f"⚠️ {escape(str(e))}")
+        return
+    # expiry=0: разбор — не сделка, отметку экспирации на графике не рисуем
+    send_with_chart(chat_id, format_analysis(res), make_chart(res, expiry=0), analysis_keyboard(symbol, tf))
+
+
 def do_backtest(chat_id, symbol, source, tf):
     typing(chat_id)
     try:
@@ -2703,6 +2784,13 @@ def handle_text(chat_id, text):
 
     if cmd in ("/start", "/menu", "/help"):
         send(chat_id, help_text(), main_menu())
+    elif cmd in ("/hour", "/day"):
+        tf = "60" if cmd == "/hour" else "1440"
+        symbol, source = resolve_symbol("".join(args)) if args else (None, None)
+        if source:
+            do_analysis(chat_id, symbol, source, tf)
+        else:
+            send(chat_id, f"{ANALYSIS[tf]}: выберите пару.", analysis_pairs_keyboard(tf))
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/expiry":
@@ -2773,13 +2861,22 @@ def handle_callback(chat_id, data):
         do_link(chat_id, test=rest == "test")
     elif kind == "paper":
         do_paper_callback(chat_id, rest)
+    elif kind == "an":
+        tf, _, raw = rest.partition(":")
+        if tf not in ANALYSIS:
+            return
+        symbol, source = resolve_symbol(raw) if raw else (None, None)
+        if source:
+            do_analysis(chat_id, symbol, source, tf)
+        else:
+            send(chat_id, f"{ANALYSIS[tf]}: выберите пару.", analysis_pairs_keyboard(tf))
     elif kind in ("sig", "bt"):
         symbol, _, tf = rest.partition(":")
         symbol, source = resolve_symbol(symbol)
-        if source and tf in TF_LABEL:
+        if source and tf in TF_LABEL and tf != "1440":
             (do_signal if kind == "sig" else do_backtest)(chat_id, symbol, source, tf)
     elif kind == "scan":
-        do_scan(chat_id, rest if rest in TF_LABEL else DEFAULT_TF)
+        do_scan(chat_id, rest if rest in TF_LABEL and rest != "1440" else DEFAULT_TF)
     elif kind == "auto":
         do_auto(chat_id)
     elif kind == "help":
@@ -2866,6 +2963,8 @@ def main():
         {"command": "signal", "description": "Сигнал по паре: /signal BTCUSDT 5"},
         {"command": "backtest", "description": "Проверка на истории: /backtest EURUSD 1"},
         {"command": "auto", "description": "Включить/выключить авто-сигналы"},
+        {"command": "hour", "description": "Часовой анализ пары"},
+        {"command": "day", "description": "Дневной анализ пары"},
         {"command": "mode", "description": "Режим: только сильные сигналы или обычный"},
         {"command": "expiry", "description": "Время экспирации: 5, 10, 15 минут…"},
         {"command": "trade", "description": "Автоторговля на Bybit (для владельца)"},

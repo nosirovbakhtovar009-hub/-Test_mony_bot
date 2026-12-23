@@ -4,7 +4,7 @@
 cd "$(dirname "$0")" || exit 1
 bad=0
 for f in test_trader test_journal test_paper test_trade_menu test_demo_menu test_bot_new test_closed test_auto \
-         test_mode_results test_max_timing test_exit_remind test_expiry_menu test_clean_mode loop_check; do
+         test_mode_results test_max_timing test_exit_remind test_expiry_menu test_clean_mode test_analysis_menu loop_check; do
     out=$(python3 -I "$f.py" 2>&1)
     code=$?
     pass=$(printf '%s\n' "$out" | grep -c '^PASS')

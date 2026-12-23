@@ -230,11 +230,13 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
     step = next((s for s in (5, 10, 15, 30, 60, 120, 240, 720, 1440)
                  if s % tf_min == 0 and s // tf_min * sw >= 100), 1440)
     zone = timezone(timedelta(hours=tz_offset))
+    daily = tf_min >= 1440   # на дневных свечах подписываем даты через равные промежутки
+    every = max(1, int(110 // sw) + 1)
     for j in range(m):
         ts = cd["t"][first + j]
-        if (ts + tz_offset * 3600) // 60 % step:
+        if ((m - 1 - j) % every) if daily else ((ts + tz_offset * 3600) // 60 % step):
             continue
-        label = datetime.fromtimestamp(ts, zone).strftime("%H:%M")
+        label = datetime.fromtimestamp(ts, zone).strftime("%d.%m" if daily else "%H:%M")
         lx = cx(j) - text_width(label, 3) // 2
         if lx >= 0 and lx + text_width(label, 3) <= W:
             cv.rect(cx(j), y1, cx(j) + 1, y1 + 5, GRID)
@@ -271,7 +273,7 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
         cv.text(x1 - text_width(label, 2) - 6, y - 17, label, color, 2)
 
     # Экспирация Pocket Option
-    if d != "WAIT":
+    if d != "WAIT" and expiry:
         ex = int(x0 + sw * (m + expiry))
         if ex < x1:
             cv.vdash(ex, y0, y1, DIM)
@@ -293,7 +295,7 @@ def render(res, fmt_price, tz_offset=5, expiry=3, levels=None, bars=BARS):
 
     # Заголовок
     tf = res["tf"]
-    title = f"{res['symbol']} {'1H' if tf == '60' else tf + 'M'}"
+    title = f"{res['symbol']} { {'60': '1H', '1440': '1D'}.get(tf, tf + 'M') }"
     x = cv.text(PAD_L, 12, title, TEXT) + 24
     if d == "WAIT":
         cv.text(x, 12, "WAIT", DIM)
