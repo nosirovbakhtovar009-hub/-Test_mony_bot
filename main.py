@@ -207,7 +207,7 @@ def save_settings():
     tmp = SETTINGS_FILE + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"mode": MODE, "expiry": EXPIRY_CANDLES}, f)
+            json.dump({"mode": MODE, "expiry": EXPIRY_CANDLES, "tf": AUTO_TF}, f)
         os.replace(tmp, SETTINGS_FILE)
     except OSError as e:
         log.warning("Не удалось сохранить настройки: %s", e)
@@ -258,6 +258,34 @@ def load_expiry():
 
 
 load_expiry()
+
+
+# ═════════════════════════ ТАЙМФРЕЙМ АВТО-СИГНАЛОВ ═════════════════════════
+
+def set_auto_tf(tf, persist=True):
+    """Меняет таймфрейм авто-сигналов без перезапуска. Возвращает False, если на таком сигналы не работают."""
+    global AUTO_TF
+    if tf not in SIGNAL_TFS:
+        return False
+    AUTO_TF = tf
+    if persist:
+        save_settings()
+        _wake.set()   # чтобы расписание проверок пересчиталось сразу
+    return True
+
+
+def load_auto_tf():
+    """Берёт сохранённый таймфрейм; если его нет — остаётся AUTO_TIMEFRAME из .env."""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as f:
+            tf = json.load(f).get("tf")
+    except (FileNotFoundError, ValueError, OSError, AttributeError):
+        return
+    if isinstance(tf, str):
+        set_auto_tf(tf, persist=False)
+
+
+load_auto_tf()
 
 
 def candles_text(n):
@@ -1152,6 +1180,7 @@ def help_text():
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
+        "• /tf — таймфрейм авто-сигналов: 1м, 5м, 15м, 30м, 1ч\n"
         "• /expiry — время экспирации: 5, 10, 15, 20 или 30 минут\n"
         "• /trade — автоторговля на Bybit (только для владельца бота), /link — подключение рынков\n"
         "• /demo — виртуальный демо-счёт Pocket Option: бот сам «ставит» по сигналам и считает баланс\n"
@@ -1205,6 +1234,7 @@ def main_menu():
         [btn("🤖 Автоторговля", "trade"), btn("🔗 Подключение рынков", "link")],
         [btn("🎮 Демо-счёт Pocket Option", "paper")],
         [btn("🎚 Режим сигналов", "mode"), btn("⏱ Экспирация", "expiry")],
+        [btn("⏲ Режим таймфрейма", "tf:")],
         [btn(ANALYSIS[tf], f"an:{tf}") for tf in ("60", "1440")],
         [btn("📊 Все интервалы", "an:")],
         [btn("ℹ️ Помощь", "help")],
@@ -1239,6 +1269,22 @@ def expiry_keyboard():
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
     rows.append([btn("🏠 Меню", "menu:main")])
     return {"inline_keyboard": rows}
+
+
+def timeframe_text():
+    return ("⏲ <b>Режим таймфрейма</b>\n"
+            f"Сейчас: <b>{TF_LABEL[AUTO_TF]}</b>, экспирация {int(AUTO_TF) * EXPIRY_CANDLES} мин "
+            f"({candles_text(EXPIRY_CANDLES)})\n\n"
+            "На этом таймфрейме приходят авто-сигналы, работают демо-счёт и автоторговля. Экспирация задана "
+            "в свечах, поэтому вместе с таймфреймом меняется и в минутах.\n"
+            "1м: сигналов больше, но шума тоже больше, и на вход остаётся мало времени. "
+            "30м и 1ч: сигналы редкие.\n"
+            "Какой таймфрейм точнее, не доказано: проверяйте на демо. Настройка общая и сохраняется после перезапуска.")
+
+
+def timeframe_keyboard():
+    row = [btn(("✅ " if t == AUTO_TF else "") + TF_LABEL[t], f"tf:{t}") for t in SIGNAL_TFS]
+    return {"inline_keyboard": [row[:3], row[3:], [btn("🏠 Меню", "menu:main")]]}
 
 
 def pairs_keyboard(pairs):
@@ -1616,7 +1662,8 @@ def next_check_time(now=None):
     (раз в AUTO_INTERVAL_MIN минут, кратно длине свечи)."""
     now = time.time() if now is None else now
     size = int(AUTO_TF) * 60
-    step = max(size, round(AUTO_INTERVAL_MIN * 60 / size) * size)
+    # на 1м проверяем каждую свечу, иначе четыре свечи из пяти пропадали бы
+    step = size if size == 60 else max(size, round(AUTO_INTERVAL_MIN * 60 / size) * size)
     return (int(now // step) + 1) * step + AUTO_DELAY_SEC
 
 
@@ -1718,8 +1765,12 @@ def auto_cycle(sent_state, subs, boundary=None):
 
 def auto_loop():
     sent_state = {}  # chat_id -> {symbol: последнее направление}, чтобы не повторять один и тот же сигнал
+    last_tf = AUTO_TF
     while True:
         try:
+            if AUTO_TF != last_tf:   # сменили таймфрейм: прежние «уже отправляли» к новому не относятся
+                sent_state.clear()
+                last_tf = AUTO_TF
             with _subs_lock:
                 subs = list(SUBS)
             if subs or wants_market():   # автоторговля и демо-счёт работают и без подписчиков на авто-сигналы
@@ -2834,6 +2885,19 @@ def do_expiry(chat_id, n=None):
     send(chat_id, expiry_text(), expiry_keyboard())
 
 
+def do_timeframe(chat_id, tf=None):
+    """Показывает таймфрейм авто-сигналов; другой — сначала включает. Менять может владелец, если он задан."""
+    if tf in SIGNAL_TFS and tf != AUTO_TF:
+        if OWNER_ID and chat_id != OWNER_ID:
+            send(chat_id, "⚠️ Менять таймфрейм может только владелец бота.\n\n" + timeframe_text(), timeframe_keyboard())
+            return
+        set_auto_tf(tf)
+        log.info("Таймфрейм авто-сигналов: %s, сменил чат %s", TF_LABEL[tf], chat_id)
+        send(chat_id, f"✅ Таймфрейм: <b>{TF_LABEL[tf]}</b>.\n\n" + timeframe_text(), timeframe_keyboard())
+        return
+    send(chat_id, timeframe_text(), timeframe_keyboard())
+
+
 def do_mode(chat_id, name=None):
     """Показывает режим сигналов; если передано имя другого режима — сначала переключает на него."""
     if name in MODES and name != MODE:
@@ -2883,6 +2947,8 @@ def handle_text(chat_id, text):
             do_analysis(chat_id, symbol, source, tf)
         else:
             send(chat_id, f"{ANALYSIS[tf]}: выберите пару.", analysis_pairs_keyboard(tf))
+    elif cmd in ("/tf", "/timeframe"):
+        do_timeframe(chat_id, TF_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/expiry":
@@ -2943,6 +3009,8 @@ def handle_callback(chat_id, data):
         send(chat_id, f"💱 <b>Форекс · Pocket Option</b>\nВыберите пару:{note}", pairs_keyboard(FOREX_PAIRS))
     elif kind == "menu":
         send(chat_id, help_text(), main_menu())
+    elif kind == "tf":
+        do_timeframe(chat_id, rest)
     elif kind == "mode":
         do_mode(chat_id, rest if rest in MODES else None)
     elif kind == "expiry":
@@ -3065,6 +3133,7 @@ def main():
         {"command": "hour", "description": "Часовой анализ пары"},
         {"command": "day", "description": "Дневной анализ пары"},
         {"command": "mode", "description": "Режим: только сильные сигналы или обычный"},
+        {"command": "tf", "description": "Таймфрейм авто-сигналов: 1м–1ч"},
         {"command": "expiry", "description": "Время экспирации: 5, 10, 15 минут…"},
         {"command": "trade", "description": "Автоторговля на Bybit (для владельца)"},
         {"command": "demo", "description": "Виртуальный демо-счёт Pocket Option"},
