@@ -128,6 +128,7 @@ ANALYSIS.update({"60": "🕐 Часовой анализ", "1440": "📅 Дне�
 MONTH = "43200"
 DEFAULT_TF = DEFAULT_TF if DEFAULT_TF in SIGNAL_TFS else "5"
 AUTO_TF = AUTO_TF if AUTO_TF in SIGNAL_TFS else "5"
+AUTO_TFS = (AUTO_TF,)
 TF_ALIASES = {
     "1": "1", "1m": "1", "1м": "1", "5": "5", "5m": "5", "5м": "5",
     "15": "15", "15m": "15", "15м": "15", "30": "30", "30m": "30", "30м": "30",
@@ -207,7 +208,10 @@ def save_settings():
     tmp = SETTINGS_FILE + ".tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"mode": MODE, "expiry": EXPIRY_CANDLES, "tf": AUTO_TF}, f)
+            data = {"mode": MODE, "expiry": EXPIRY_CANDLES, "tf": AUTO_TF}
+            if len(AUTO_TFS) > 1:
+                data["tfs"] = list(AUTO_TFS)
+            json.dump(data, f)
         os.replace(tmp, SETTINGS_FILE)
     except OSError as e:
         log.warning("Не удалось сохранить настройки: %s", e)
@@ -262,27 +266,41 @@ load_expiry()
 
 # ═════════════════════════ ТАЙМФРЕЙМ АВТО-СИГНАЛОВ ═════════════════════════
 
-def set_auto_tf(tf, persist=True):
-    """Меняет таймфрейм авто-сигналов без перезапуска. Возвращает False, если на таком сигналы не работают."""
-    global AUTO_TF
-    if tf not in SIGNAL_TFS:
+MAX_AUTO_TFS = 3      # больше — слишком много запросов к источнику форекс и сообщений в чате
+
+
+def set_auto_tfs(tfs, persist=True):
+    """Задаёт таймфреймы авто-сигналов (от 1 до MAX_AUTO_TFS). Возвращает False, если набор не подходит."""
+    global AUTO_TF, AUTO_TFS
+    chosen = tuple(t for t in SIGNAL_TFS if t in tfs)
+    if not chosen or len(chosen) > MAX_AUTO_TFS:
         return False
-    AUTO_TF = tf
+    AUTO_TFS, AUTO_TF = chosen, chosen[0]
     if persist:
         save_settings()
-        _wake.set()   # чтобы расписание проверок пересчиталось сразу
+        _wake.set()   # чтобы новые таймфреймы проверились сразу
     return True
 
 
+def set_auto_tf(tf, persist=True):
+    """Оставляет один таймфрейм."""
+    return set_auto_tfs((tf,), persist)
+
+
+def tfs_label():
+    return ", ".join(TF_LABEL[t] for t in AUTO_TFS)
+
+
 def load_auto_tf():
-    """Берёт сохранённый таймфрейм; если его нет — остаётся AUTO_TIMEFRAME из .env."""
+    """Берёт сохранённые таймфреймы; если их нет — остаётся AUTO_TIMEFRAME из .env."""
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as f:
-            tf = json.load(f).get("tf")
+            data = json.load(f)
+        tfs = data.get("tfs") or [data.get("tf")]
     except (FileNotFoundError, ValueError, OSError, AttributeError):
         return
-    if isinstance(tf, str):
-        set_auto_tf(tf, persist=False)
+    if isinstance(tfs, list):
+        set_auto_tfs(tfs, persist=False)
 
 
 load_auto_tf()
@@ -1272,18 +1290,18 @@ def expiry_keyboard():
 
 
 def timeframe_text():
+    mins = ", ".join(f"{TF_LABEL[t]} → {int(t) * EXPIRY_CANDLES} мин" for t in AUTO_TFS)
     return ("⏲ <b>Режим таймфрейма</b>\n"
-            f"Сейчас: <b>{TF_LABEL[AUTO_TF]}</b>, экспирация {int(AUTO_TF) * EXPIRY_CANDLES} мин "
-            f"({candles_text(EXPIRY_CANDLES)})\n\n"
-            "На этом таймфрейме приходят авто-сигналы, работают демо-счёт и автоторговля. Экспирация задана "
-            "в свечах, поэтому вместе с таймфреймом меняется и в минутах.\n"
-            "1м: сигналов больше, но шума тоже больше, и на вход остаётся мало времени. "
-            "30м и 1ч: сигналы редкие.\n"
-            "Какой таймфрейм точнее, не доказано: проверяйте на демо. Настройка общая и сохраняется после перезапуска.")
+            f"Сейчас: <b>{tfs_label()}</b>\nЭкспирация ({candles_text(EXPIRY_CANDLES)}): {mins}\n\n"
+            f"Нажимайте, чтобы включить или выключить. Можно от 1 до {MAX_AUTO_TFS} сразу. "
+            "На выбранных таймфреймах приходят авто-сигналы, работают демо-счёт и автоторговля "
+            "(по одной паре на Bybit открывается только одна позиция).\n"
+            "Сигналы с разных таймфреймов могут противоречить друг другу: один вверх, другой вниз.\n"
+            "Больше таймфреймов не значит точнее: проверяйте на демо. Настройка общая и сохраняется после перезапуска.")
 
 
 def timeframe_keyboard():
-    row = [btn(("✅ " if t == AUTO_TF else "") + TF_LABEL[t], f"tf:{t}") for t in SIGNAL_TFS]
+    row = [btn(("✅ " if t in AUTO_TFS else "") + TF_LABEL[t], f"tf:{t}") for t in SIGNAL_TFS]
     return {"inline_keyboard": [row[:3], row[3:], [btn("🏠 Меню", "menu:main")]]}
 
 
@@ -1625,25 +1643,26 @@ def scan(tf, pairs=None):
         return list(ex.map(job, pairs))
 
 
-def scan_parts(pending=None, boundary=None):
+def scan_parts(pending=None, boundary=None, tf=None):
     """Результаты проверки рынка по частям, в порядке готовности.
 
     Проверка с контролем времени (boundary) делится на две независимые группы: Bybit (быстрый источник) и форекс
     (Yahoo — медленнее и иногда сам запаздывает). Форекс запрашивается в фоне сразу, а сигналы по крипте уходят,
     не дожидаясь его: раньше один медленный или зависший ответ Yahoo (таймаут до 15 с) задерживал вообще все
     сигналы. Повторные запросы (pending) и проверка без boundary идут одним куском, как раньше."""
+    tf = tf or AUTO_TF
     if pending is not None:
-        yield scan(AUTO_TF, pending)
+        yield scan(tf, pending)
         return
     if boundary is None:
-        yield scan(AUTO_TF)
+        yield scan(tf)
         return
     crypto = [(s, "bybit") for s in CRYPTO_PAIRS]
     forex = [(s, "yahoo") for s in FOREX_PAIRS]
     with ThreadPoolExecutor(max_workers=1) as ex:
-        later = ex.submit(scan, AUTO_TF, forex) if forex else None
+        later = ex.submit(scan, tf, forex) if forex else None
         if crypto:
-            yield scan(AUTO_TF, crypto)
+            yield scan(tf, crypto)
         if later is not None:
             yield later.result()
 
@@ -1657,23 +1676,26 @@ def candle_boundary(now=None, tf=None):
     return int((time.time() if now is None else now) // size) * size
 
 
-def next_check_time(now=None):
+def next_check_time(now=None, tf=None):
     """Когда авто-проверка стартует в следующий раз: через AUTO_DELAY_SEC после ближайшего закрытия свечи
     (раз в AUTO_INTERVAL_MIN минут, кратно длине свечи)."""
     now = time.time() if now is None else now
-    size = int(AUTO_TF) * 60
+    if tf is None:   # ближайшая проверка по всем выбранным
+        return min(next_check_time(now, t) for t in AUTO_TFS)
+    size = int(tf) * 60
     # на 1м проверяем каждую свечу, иначе четыре свечи из пяти пропадали бы
     step = size if size == 60 else max(size, round(AUTO_INTERVAL_MIN * 60 / size) * size)
     return (int(now // step) + 1) * step + AUTO_DELAY_SEC
 
 
-def auto_cycle(sent_state, subs, boundary=None):
+def auto_cycle(sent_state, subs, boundary=None, tf=None):
     """Одна проверка рынка для авто-сигналов. Возвращает статистику: почему сигналов нет или сколько отправлено.
 
     boundary — время закрытия свечи, к которому идёт проверка (так зовёт auto_loop). Тогда включается контроль
     времени: пара, по которой источник ещё не отдал эту свечу, перезапрашивается (RETRY_WAITS), а сигнал старше
     SIGNAL_MAX_DELAY секунд после закрытия свечи или «тянущийся» с прошлых свечей не отправляется: вход по нему
     уже неточный. Без boundary — старое поведение (проверка «как есть»)."""
+    tf = tf or AUTO_TF
     st = {"time": time.time(), "pairs": 0, "errors": 0, "closed": 0, "raw": 0, "live": 0,
           "sent": 0, "repeat": 0, "skipped_edge": 0, "late": 0, "behind": 0, "retries": 0,
           "boundary": boundary, "lag": None if boundary is None else max(0.0, time.time() - boundary),
@@ -1725,7 +1747,7 @@ def auto_cycle(sent_state, subs, boundary=None):
                     st["skipped_edge"] += 1   # история пары статистически в минусе; пользователю не отправляли
                     state[r["symbol"]] = "WAIT"
                     continue
-                res = send_signal(chat, r, signal_keyboard(r["symbol"], AUTO_TF), prefix="🔔 <b>Авто-сигнал</b>\n")
+                res = send_signal(chat, r, signal_keyboard(r["symbol"], tf), prefix="🔔 <b>Авто-сигнал</b>\n")
                 if res.get("error_code") == 403:  # пользователь заблокировал бота
                     with _subs_lock:
                         SUBS.discard(chat)
@@ -1742,7 +1764,7 @@ def auto_cycle(sent_state, subs, boundary=None):
 
     while True:
         behind = []
-        for part in scan_parts(pending, boundary):
+        for part in scan_parts(pending, boundary, tf):
             behind += handle(part)
         if not behind or not waits:
             break
@@ -1750,7 +1772,7 @@ def auto_cycle(sent_state, subs, boundary=None):
         time.sleep(waits.pop(0))
         st["retries"] += 1
         for r in behind:
-            drop_cache(r["symbol"], AUTO_TF)
+            drop_cache(r["symbol"], tf)
         pending = [(r["symbol"], r["source"]) for r in behind]
     allres = list(latest.values())
     errors = [r for r in allres if "error" in r]
@@ -1763,40 +1785,60 @@ def auto_cycle(sent_state, subs, boundary=None):
     return st
 
 
+def run_check(tf, state, subs):
+    """Проверка одного таймфрейма с записью в лог."""
+    try:
+        st = auto_cycle(state, subs, candle_boundary(tf=tf), tf)
+        LAST_CYCLE.clear()
+        LAST_CYCLE.update(st)
+        log.info("Авто %s: пар %d (ошибок %d, форекс закрыт %d) · сигналов до фильтров %d, после %d · "
+                 "отправлено %d, уже были %d, запоздало %d, отсеяно по истории %d · старт через %.0f с "
+                 "после закрытия свечи, повторов %d",
+                 TF_LABEL[tf], st["pairs"], st["errors"], st["closed"], st["raw"], st["live"],
+                 st["sent"], st["repeat"], st["late"], st["skipped_edge"], st["lag"], st["retries"])
+        if st["delays"]:
+            log.info("Авто: сигналы дошли через %.1f с после закрытия свечи (самый поздний — %.1f с)",
+                     sum(st["delays"]) / len(st["delays"]), max(st["delays"]))
+        if st["errors"]:
+            log.warning("Авто: не удалось получить данные: %s", st["error_text"])
+        if st["behind"]:
+            log.warning("Авто: источник не отдал свежую свечу по %d парам — пропущены до следующей проверки",
+                        st["behind"])
+    except Exception:
+        log.exception("Ошибка в авто-сигналах")
+
+
 def auto_loop():
-    sent_state = {}  # chat_id -> {symbol: последнее направление}, чтобы не повторять один и тот же сигнал
-    last_tf = AUTO_TF
+    states, next_at = {}, {}   # по таймфрейму: {chat_id: {symbol: направление}} и время следующей проверки
     while True:
         try:
-            if AUTO_TF != last_tf:   # сменили таймфрейм: прежние «уже отправляли» к новому не относятся
-                sent_state.clear()
-                last_tf = AUTO_TF
             with _subs_lock:
                 subs = list(SUBS)
+            for tf in list(states):
+                if tf not in AUTO_TFS:   # таймфрейм выключили: его «уже отправляли» больше не нужно
+                    del states[tf]
+                    next_at.pop(tf, None)
             if subs or wants_market():   # автоторговля и демо-счёт работают и без подписчиков на авто-сигналы
-                st = auto_cycle(sent_state, subs, candle_boundary())
-                LAST_CYCLE.clear()
-                LAST_CYCLE.update(st)
-                log.info("Авто: пар %d (ошибок %d, форекс закрыт %d) · сигналов до фильтров %d, после %d · "
-                         "отправлено %d, уже были %d, запоздало %d, отсеяно по истории %d · старт через %.0f с "
-                         "после закрытия свечи, повторов %d",
-                         st["pairs"], st["errors"], st["closed"], st["raw"], st["live"],
-                         st["sent"], st["repeat"], st["late"], st["skipped_edge"], st["lag"], st["retries"])
-                if st["delays"]:
-                    log.info("Авто: сигналы дошли через %.1f с после закрытия свечи (самый поздний — %.1f с)",
-                             sum(st["delays"]) / len(st["delays"]), max(st["delays"]))
-                if st["errors"]:
-                    log.warning("Авто: не удалось получить данные: %s", st["error_text"])
-                if st["behind"]:
-                    log.warning("Авто: источник не отдал свежую свечу по %d парам — пропущены до следующей проверки",
-                                st["behind"])
-            for chat in list(sent_state):
-                if chat not in SUBS:
-                    sent_state.pop(chat, None)
+                now = time.time()
+                due = [t for t in AUTO_TFS if now >= next_at.get(t, 0) - 0.5]
+                for t in due:
+                    next_at[t] = next_check_time(tf=t)
+                jobs = [(t, states.setdefault(t, {}), subs) for t in due]
+                if len(jobs) == 1:
+                    run_check(*jobs[0])
+                elif jobs:   # одновременно, чтобы второй таймфрейм не опаздывал из-за первого
+                    with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
+                        list(ex.map(lambda j: run_check(*j), jobs))
+            for state in states.values():
+                for chat in list(state):
+                    if chat not in SUBS:
+                        state.pop(chat, None)
         except Exception:
             log.exception("Ошибка в авто-сигналах")
         # следующая проверка — сразу после ближайшего закрытия свечи, а не «через 5 минут от конца этой»
-        _wake.wait(max(1.0, next_check_time() - time.time()))
+        due_at = min(next_at.values()) if next_at else next_check_time()
+        if _wake.wait(max(1.0, due_at - time.time())):
+            next_at.clear()   # разбудили (подписка, новый таймфрейм) — проверить всё сразу
         _wake.clear()
 
 
@@ -1806,7 +1848,7 @@ def format_status(chat_id):
              f"Авто-сигналы: {'🔔 включены' if on else '🔕 выключены — включить: /auto'}",
              f"Режим сигналов: {MODES[MODE]['title']} (сменить: /mode)",
              f"Фильтры: ADX ≥ {ADX_MIN:.0f}" + (" · старший таймфрейм" if MTF_FILTER else "")
-             + f" · сила ≥ {MIN_SCORE}/6 · таймфрейм {TF_LABEL[AUTO_TF]}",
+             + f" · сила ≥ {MIN_SCORE}/6 · таймфрейм {tfs_label()}",
              f"Проверка рынка — сразу после закрытия свечи. Следующая: {fmt_hms(next_check_time())}"]
     st = LAST_CYCLE
     if not st:
@@ -2444,7 +2486,15 @@ def trade_candidates(results):
     return out
 
 
+_trading_lock = threading.Lock()
+
+
 def run_trading(results):
+    with _trading_lock:
+        _run_trading(results)
+
+
+def _run_trading(results):
     """Открывает сделки по сигналам цикла и сообщает владельцу. Работает в отдельном потоке, чтобы не задерживать чаты."""
     if TRADER is None:
         return
@@ -2859,7 +2909,7 @@ def do_scan(chat_id, tf):
 def do_auto(chat_id):
     if toggle_sub(chat_id):
         send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nПроверяю {len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на "
-                      f"таймфрейме {TF_LABEL[AUTO_TF]} сразу после закрытия каждой свечи и пишу, когда появляется "
+                      f"таймфрейме {tfs_label()} сразу после закрытия каждой свечи и пишу, когда появляется "
                       f"сигнал силой ≥ {MIN_SCORE}/6, прошедший фильтры. В сигнале указаны точное время входа и "
                       f"экспирации; запоздавший больше чем на {SIGNAL_MAX_DELAY} с не отправляю — вход по нему уже "
                       "неточный."
@@ -2885,17 +2935,19 @@ def do_expiry(chat_id, n=None):
     send(chat_id, expiry_text(), expiry_keyboard())
 
 
-def do_timeframe(chat_id, tf=None):
-    """Показывает таймфрейм авто-сигналов; другой — сначала включает. Менять может владелец, если он задан."""
-    if tf in SIGNAL_TFS and tf != AUTO_TF:
-        if OWNER_ID and chat_id != OWNER_ID:
-            send(chat_id, "⚠️ Менять таймфрейм может только владелец бота.\n\n" + timeframe_text(), timeframe_keyboard())
-            return
-        set_auto_tf(tf)
-        log.info("Таймфрейм авто-сигналов: %s, сменил чат %s", TF_LABEL[tf], chat_id)
-        send(chat_id, f"✅ Таймфрейм: <b>{TF_LABEL[tf]}</b>.\n\n" + timeframe_text(), timeframe_keyboard())
+def do_timeframe(chat_id, tfs=None):
+    """Показывает таймфреймы авто-сигналов; если передан новый набор — включает его. Менять может владелец, если задан."""
+    if tfs is None or set(tfs) == set(AUTO_TFS):
+        send(chat_id, timeframe_text(), timeframe_keyboard())
         return
-    send(chat_id, timeframe_text(), timeframe_keyboard())
+    if OWNER_ID and chat_id != OWNER_ID:
+        note = "⚠️ Менять таймфрейм может только владелец бота."
+    elif set_auto_tfs(tfs):
+        log.info("Таймфреймы авто-сигналов: %s, сменил чат %s", tfs_label(), chat_id)
+        note = f"✅ Таймфреймы: <b>{tfs_label()}</b>."
+    else:
+        note = f"⚠️ Нужно от 1 до {MAX_AUTO_TFS} таймфреймов. Чтобы убрать последний, сначала включите другой."
+    send(chat_id, note + "\n\n" + timeframe_text(), timeframe_keyboard())
 
 
 def do_mode(chat_id, name=None):
@@ -2948,7 +3000,8 @@ def handle_text(chat_id, text):
         else:
             send(chat_id, f"{ANALYSIS[tf]}: выберите пару.", analysis_pairs_keyboard(tf))
     elif cmd in ("/tf", "/timeframe"):
-        do_timeframe(chat_id, TF_ALIASES.get(args[0].lower()) if args else None)
+        tfs = [TF_ALIASES.get(a.lower()) for a in args]
+        do_timeframe(chat_id, tfs if tfs and None not in tfs else None)
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/expiry":
@@ -3010,7 +3063,7 @@ def handle_callback(chat_id, data):
     elif kind == "menu":
         send(chat_id, help_text(), main_menu())
     elif kind == "tf":
-        do_timeframe(chat_id, rest)
+        do_timeframe(chat_id, set(AUTO_TFS) ^ {rest} if rest in SIGNAL_TFS else None)
     elif kind == "mode":
         do_mode(chat_id, rest if rest in MODES else None)
     elif kind == "expiry":
