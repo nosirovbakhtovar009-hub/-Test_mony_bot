@@ -58,6 +58,14 @@ m.AI = m.ai.Advisor("sk-test")
 Reply.status_code = 429
 m.handle_callback(1, "ai:BTCUSDT:5")
 check("ошибка без ключа в тексте", "429" in OUT[-1][0] and "sk-test" not in OUT[-1][0])
+Reply.status_code = 200
+CALLS.clear()
+os.environ.update(GEMINI_API_KEY="g-test", OPENAI_API_KEY="sk-test")
+m.AI = m.ai.Advisor.from_env()
+m.handle_callback(1, "ai:BTCUSDT:5")
+url, body, head = CALLS[0]
+check("Gemini в приоритете", "googleapis.com" in url and body["model"] == "gemini-3.5-flash-lite"
+      and "max_completion_tokens" not in body and head["Authorization"] == "Bearer g-test", (url, body["model"]))
 m.handle_callback(1, "ai:")
 check("выбор пары", "ai:BTCUSDT:" in str(OUT[-1][1]))
 sys.exit(1 if bad else 0)

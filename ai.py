@@ -1,6 +1,7 @@
-"""ИИ-разбор сигнала через OpenAI (ChatGPT). Это второе мнение по тем же свечам, а не гарантия.
+"""ИИ-разбор сигнала: бесплатно через Google Gemini или платно через OpenAI (ChatGPT). Это второе мнение по тем же свечам, а не гарантия.
 
-Нужен свой ключ OPENAI_API_KEY в .env (платный, оплачивается на platform.openai.com отдельно от подписки ChatGPT).
+В .env нужен один ключ: GEMINI_API_KEY (бесплатный тариф, aistudio.google.com) или OPENAI_API_KEY (платный,
+platform.openai.com). Если заданы оба, берётся бесплатный Gemini.
 """
 import os
 import threading
@@ -9,6 +10,7 @@ from datetime import datetime, timezone
 import requests
 
 URL = "https://api.openai.com/v1/chat/completions"
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 CANDLES = 40
 
 SYSTEM = (
@@ -24,8 +26,10 @@ class AIError(Exception):
 
 
 class Advisor:
-    def __init__(self, key, model="gpt-6-luna", effort="low", daily_limit=50):
+    def __init__(self, key, model="gpt-6-luna", effort="low", daily_limit=50, gemini=False):
         self.key, self.model, self.effort, self.daily_limit = key.strip(), model, effort, daily_limit
+        self.gemini = gemini
+        self.name, self.url = ("Gemini", GEMINI_URL) if gemini else ("OpenAI", URL)
         self._lock = threading.Lock()
         self._cache, self._day, self._used = {}, None, 0
 
@@ -35,8 +39,11 @@ class Advisor:
             limit = int(os.getenv("AI_DAILY_LIMIT", "50"))
         except ValueError:
             limit = 50
-        return cls(os.getenv("OPENAI_API_KEY", ""), os.getenv("OPENAI_MODEL", "") or "gpt-6-luna",
-                   os.getenv("AI_EFFORT", "low").strip(), limit)
+        effort = os.getenv("AI_EFFORT", "low").strip()
+        gemini = os.getenv("GEMINI_API_KEY", "").strip()
+        if gemini:
+            return cls(gemini, os.getenv("GEMINI_MODEL", "") or "gemini-3.5-flash-lite", effort, limit, gemini=True)
+        return cls(os.getenv("OPENAI_API_KEY", ""), os.getenv("OPENAI_MODEL", "") or "gpt-6-luna", effort, limit)
 
     def prompt(self, res):
         cd, ind, i = res["cd"], res["ind"], len(res["cd"]["c"]) - 1
@@ -52,7 +59,7 @@ class Advisor:
     def ask(self, res):
         """Текст мнения ИИ. Одна свеча — один платный запрос (повторное нажатие берёт из памяти)."""
         if not self.key:
-            raise AIError("не задан ключ OPENAI_API_KEY")
+            raise AIError("не задан ключ GEMINI_API_KEY или OPENAI_API_KEY")
         cache_key = (res["symbol"], res["tf"], res["closed_at"])
         with self._lock:
             if cache_key in self._cache:
@@ -63,25 +70,29 @@ class Advisor:
             if self._used >= self.daily_limit:
                 raise AIError(f"дневной лимит запросов ({self.daily_limit}) исчерпан")
             self._used += 1
-        body = {"model": self.model, "max_completion_tokens": 2000,
+        body = {"model": self.model,
                 "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": self.prompt(res)}]}
+        if not self.gemini:
+            body["max_completion_tokens"] = 2000     # ограничить расходы на платном тарифе
         if self.effort:
             body["reasoning_effort"] = self.effort
         try:
-            r = requests.post(URL, json=body, headers={"Authorization": f"Bearer {self.key}"}, timeout=60)
+            r = requests.post(self.url, json=body, headers={"Authorization": f"Bearer {self.key}"}, timeout=60)
         except requests.RequestException as e:
-            raise AIError(f"нет связи с OpenAI ({e.__class__.__name__})")
+            raise AIError(f"нет связи с {self.name} ({e.__class__.__name__})")
         if r.status_code != 200:
-            reason = {401: "ключ не принят", 403: "доступ запрещён (возможно, из вашей страны)",
+            limit = ("бесплатный лимит исчерпан, попробуйте позже" if self.gemini
+                     else "кончились деньги на счёте API или слишком много запросов")
+            reason = {400: "запрос не принят (проверьте ключ)", 401: "ключ не принят", 403: "доступ запрещён (возможно, из вашей страны)",
                       404: "такой модели нет (проверьте OPENAI_MODEL)",
-                      429: "кончились деньги на счёте API или слишком много запросов"}.get(r.status_code, "ошибка")
-            raise AIError(f"OpenAI: {reason}, код {r.status_code}")
+                      429: limit}.get(r.status_code, "ошибка")
+            raise AIError(f"{self.name}: {reason}, код {r.status_code}")
         try:
             text = (r.json()["choices"][0]["message"]["content"] or "").strip()
         except (ValueError, KeyError, IndexError, TypeError):
-            raise AIError("OpenAI прислал непонятный ответ")
+            raise AIError(f"{self.name} прислал непонятный ответ")
         if not text:
-            raise AIError("OpenAI прислал пустой ответ")
+            raise AIError(f"{self.name} прислал пустой ответ")
         with self._lock:
             self._cache[cache_key] = text[:1500]
         return text[:1500]

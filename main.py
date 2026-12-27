@@ -48,7 +48,7 @@ except ImportError:
     paper = None          # без paper.py бот работает как раньше, просто без демо-счёта
 
 try:
-    import ai             # ИИ-разбор через OpenAI (файл ai.py рядом с main.py)
+    import ai             # ИИ-разбор через Gemini или OpenAI (файл ai.py рядом с main.py)
 except ImportError:
     ai = None             # без ai.py бот работает как раньше, просто без ИИ
 
@@ -112,7 +112,7 @@ MIN_TRADES = 30                                         # меньше сдел�
 OWNER_ID = env_num("OWNER_ID", 0)                       # Telegram ID владельца: только он управляет автоторговлей (узнать: /myid)
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()  # ключ и секрет Bybit для автоторговли — только в .env, не в чат
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
-AI = ai.Advisor.from_env() if ai is not None else None  # ИИ-разбор: нужен OPENAI_API_KEY в .env
+AI = ai.Advisor.from_env() if ai is not None else None  # ИИ-разбор: GEMINI_API_KEY (бесплатно) или OPENAI_API_KEY в .env
 AI_AUTO = env_num("AI_AUTO", 0)                         # 1 — ИИ сам комментирует каждый авто-сигнал владельцу
 BYBIT_TESTNET = env_num("BYBIT_TESTNET", 0)             # 1 — тестовая сеть Bybit (виртуальные деньги)
 BYBIT_DEMO = env_num("BYBIT_DEMO", 0)                   # 1 — «Демо-трейдинг» Bybit (виртуальные деньги, ключи из демо-режима)
@@ -1202,7 +1202,7 @@ def help_text():
         "• Кнопки ниже или просто напишите пару: <code>BTCUSDT</code>, <code>EURUSD 1</code>, <code>eth 15</code>\n"
         "• /scan — найти самые сильные сигналы сейчас\n"
         "• /hour и /day — часовой и дневной анализ пары с временем\n"
-        "• /ai BTCUSDT 5 — мнение ИИ (ChatGPT) о паре; нужен свой ключ OpenAI\n"
+        "• /ai BTCUSDT 5 — мнение ИИ о паре; нужен ключ Gemini (бесплатный) или OpenAI\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
@@ -1263,7 +1263,7 @@ def main_menu():
         [btn("⏲ Режим таймфрейма", "tf:")],
         [btn(ANALYSIS[tf], f"an:{tf}") for tf in ("60", "1440")],
         [btn("📊 Все интервалы", "an:")],
-        [btn("🧠 ИИ-разбор (ChatGPT)", "ai:")],
+        [btn("🧠 ИИ-разбор", "ai:")],
         [btn("ℹ️ Помощь", "help")],
     ]}
 
@@ -2922,8 +2922,8 @@ def ai_ready(chat_id):
     """Можно ли этому чату спрашивать ИИ (запросы платные, поэтому только владельцу). Иначе объясняет почему."""
     if AI is None or not AI.key:
         send(chat_id, "🧠 <b>ИИ-разбор не подключён</b>\n\nНужно добавить в файл .env две строки и перезапустить "
-                      "бота:\n<code>OPENAI_API_KEY=ваш_ключ</code>\n<code>OWNER_ID=ваш_ID</code> (узнать: /myid)\n\n"
-                      "Ключ платный, берётся на platform.openai.com. В чат его не присылайте.")
+                      "бота:\n<code>GEMINI_API_KEY=ваш_ключ</code>\n<code>OWNER_ID=ваш_ID</code> (узнать: /myid)\n\n"
+                      "Бесплатный ключ берётся на aistudio.google.com. В чат его не присылайте.")
         return False
     if not OWNER_ID or chat_id != OWNER_ID:
         send(chat_id, "🧠 ИИ-разбор доступен только владельцу бота (строка OWNER_ID в .env, узнать ID: /myid).")
@@ -3274,7 +3274,7 @@ def main():
         {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},
         {"command": "journal", "description": "Журнал: реальные результаты сигналов"},
         {"command": "stats", "description": "Результаты по парам и часам"},
-        {"command": "ai", "description": "ИИ-разбор пары (ChatGPT)"},
+        {"command": "ai", "description": "ИИ-разбор пары"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()
