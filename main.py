@@ -47,6 +47,11 @@ try:
 except ImportError:
     paper = None          # без paper.py бот работает как раньше, просто без демо-счёта
 
+try:
+    import ai             # ИИ-разбор через Gemini или OpenAI (файл ai.py рядом с main.py)
+except ImportError:
+    ai = None             # без ai.py бот работает как раньше, просто без ИИ
+
 
 # ═════════════════════════ НАСТРОЙКИ ═════════════════════════
 
@@ -107,6 +112,8 @@ MIN_TRADES = 30                                         # меньше сдел�
 OWNER_ID = env_num("OWNER_ID", 0)                       # Telegram ID владельца: только он управляет автоторговлей (узнать: /myid)
 BYBIT_API_KEY = os.getenv("BYBIT_API_KEY", "").strip()  # ключ и секрет Bybit для автоторговли — только в .env, не в чат
 BYBIT_API_SECRET = os.getenv("BYBIT_API_SECRET", "").strip()
+AI = ai.Advisor.from_env() if ai is not None else None  # ИИ-разбор: GEMINI_API_KEY (бесплатно) или OPENAI_API_KEY в .env
+AI_AUTO = env_num("AI_AUTO", 0)                         # 1 — ИИ сам комментирует каждый авто-сигнал владельцу
 BYBIT_TESTNET = env_num("BYBIT_TESTNET", 0)             # 1 — тестовая сеть Bybit (виртуальные деньги)
 BYBIT_DEMO = env_num("BYBIT_DEMO", 0)                   # 1 — «Демо-трейдинг» Bybit (виртуальные деньги, ключи из демо-режима)
 PAPER_START = env_num("PAPER_START", 1000, float)       # виртуальный демо-счёт: стартовый баланс, $
@@ -1195,6 +1202,7 @@ def help_text():
         "• Кнопки ниже или просто напишите пару: <code>BTCUSDT</code>, <code>EURUSD 1</code>, <code>eth 15</code>\n"
         "• /scan — найти самые сильные сигналы сейчас\n"
         "• /hour и /day — часовой и дневной анализ пары с временем\n"
+        "• /ai BTCUSDT 5 — мнение ИИ о паре; нужен ключ Gemini (бесплатный) или OpenAI\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
@@ -1255,6 +1263,7 @@ def main_menu():
         [btn("⏲ Режим таймфрейма", "tf:")],
         [btn(ANALYSIS[tf], f"an:{tf}") for tf in ("60", "1440")],
         [btn("📊 Все интервалы", "an:")],
+        [btn("🧠 ИИ-разбор", "ai:")],
         [btn("ℹ️ Помощь", "help")],
     ]}
 
@@ -1349,6 +1358,7 @@ def signal_keyboard(symbol, tf):
     return {"inline_keyboard": [
         tfs,
         [btn("🔄 Обновить", f"sig:{symbol}:{tf}"), btn("📈 Проверка на истории", f"bt:{symbol}:{tf}")],
+        *([[btn("🧠 Мнение ИИ", f"ai:{symbol}:{tf}")]] if AI is not None and AI.key else []),
         [btn("🏠 Меню", "menu:main")],
     ]}
 
@@ -1760,6 +1770,8 @@ def auto_cycle(sent_state, subs, boundary=None, tf=None):
                     st["sent"] += 1
                     st["delays"].append(max(0.0, time.time() - r["closed_at"]))
                     journal_add(r, "auto", chat)
+                    if AI_AUTO and AI is not None and AI.key and OWNER_ID and chat == OWNER_ID:
+                        start_ai(send_ai, chat, r)   # после сигнала, чтобы не задерживать его
         return behind
 
     while True:
@@ -2900,6 +2912,59 @@ def do_backtest(chat_id, symbol, source, tf):
     send(chat_id, format_backtest(res), signal_keyboard(symbol, tf))
 
 
+def ai_keyboard():
+    pairs = CRYPTO_PAIRS + FOREX_PAIRS
+    rows = [[btn(p, f"ai:{p}:{DEFAULT_TF}") for p in pairs[i:i + 3]] for i in range(0, len(pairs), 3)]
+    return {"inline_keyboard": rows + [[btn("🏠 Меню", "menu:main")]]}
+
+
+def ai_ready(chat_id):
+    """Можно ли этому чату спрашивать ИИ (запросы платные, поэтому только владельцу). Иначе объясняет почему."""
+    if AI is None or not AI.key:
+        send(chat_id, "🧠 <b>ИИ-разбор не подключён</b>\n\nНужно добавить в файл .env две строки и перезапустить "
+                      "бота:\n<code>GEMINI_API_KEY=ваш_ключ</code>\n<code>OWNER_ID=ваш_ID</code> (узнать: /myid)\n\n"
+                      "Бесплатный ключ берётся на aistudio.google.com. В чат его не присылайте.")
+        return False
+    if not OWNER_ID or chat_id != OWNER_ID:
+        send(chat_id, "🧠 ИИ-разбор доступен только владельцу бота (строка OWNER_ID в .env, узнать ID: /myid).")
+        return False
+    return True
+
+
+def send_ai(chat_id, res):
+    try:
+        text = AI.ask(res)
+    except ai.AIError as e:
+        send(chat_id, f"⚠️ ИИ: {escape(str(e))}")
+        return
+    except Exception:
+        log.exception("Ошибка ИИ-разбора %s", res.get("symbol"))
+        send(chat_id, "⚠️ ИИ: не получилось сделать разбор")
+        return
+    send(chat_id, f"🧠 <b>{res['symbol']} · {TF_LABEL[res['tf']]}</b>, свеча {fmt_time(res['closed_at'])}\n"
+                  f"{escape(text)}\n\n<i>Это мнение ИИ, а не гарантия: он тоже часто ошибается.</i>")
+
+
+def do_ai(chat_id, symbol, source, tf):
+    if not ai_ready(chat_id):
+        return
+    typing(chat_id)
+    try:
+        res = analyze(symbol, source, tf)
+    except DataError as e:
+        send(chat_id, f"⚠️ {escape(str(e))}")
+        return
+    if res["stale"]:
+        send(chat_id, "⏸ Рынок форекс сейчас закрыт, разбирать нечего.")
+        return
+    send_ai(chat_id, res)
+
+
+def start_ai(target, *args):
+    """ИИ отвечает несколько секунд: в отдельном потоке, чтобы не задерживать сигналы и кнопки."""
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
 def do_scan(chat_id, tf):
     typing(chat_id)
     text, strong = format_scan(scan(tf), tf)
@@ -3024,6 +3089,13 @@ def handle_text(chat_id, text):
         send(chat_id, "<b>Крипто (Bybit, круглосуточно):</b>\n" + ", ".join(CRYPTO_PAIRS)
              + "\n\n<b>Форекс (Pocket Option, по будням):</b>\n" + ", ".join(FOREX_PAIRS)
              + "\n\nМожно написать и другую пару Bybit, например <code>AVAXUSDT</code>.", main_menu())
+    elif cmd == "/ai":
+        if args:
+            parsed = symbol_and_tf(chat_id, args, "Напишите пару и таймфрейм: <code>/ai BTCUSDT 5</code>")
+            if parsed:
+                start_ai(do_ai, chat_id, *parsed)
+        elif ai_ready(chat_id):
+            send(chat_id, "🧠 <b>ИИ-разбор</b>: выберите пару.", ai_keyboard())
     elif cmd == "/scan":
         tf = TF_ALIASES.get(args[0].lower()) if args else DEFAULT_TF
         do_scan(chat_id, tf or DEFAULT_TF)
@@ -3093,6 +3165,13 @@ def handle_callback(chat_id, data):
         symbol, source = resolve_symbol(symbol)
         if source and tf in SIGNAL_TFS:
             (do_signal if kind == "sig" else do_backtest)(chat_id, symbol, source, tf)
+    elif kind == "ai":
+        symbol, _, tf = rest.partition(":")
+        symbol, source = resolve_symbol(symbol) if symbol else (None, None)
+        if source and tf in SIGNAL_TFS:
+            start_ai(do_ai, chat_id, symbol, source, tf)
+        elif ai_ready(chat_id):
+            send(chat_id, "🧠 <b>ИИ-разбор</b>: выберите пару.", ai_keyboard())
     elif kind == "scan":
         do_scan(chat_id, rest if rest in SIGNAL_TFS else DEFAULT_TF)
     elif kind == "auto":
@@ -3195,6 +3274,7 @@ def main():
         {"command": "status", "description": "Почему нет авто-сигналов: итоги проверки"},
         {"command": "journal", "description": "Журнал: реальные результаты сигналов"},
         {"command": "stats", "description": "Результаты по парам и часам"},
+        {"command": "ai", "description": "ИИ-разбор пары"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()
