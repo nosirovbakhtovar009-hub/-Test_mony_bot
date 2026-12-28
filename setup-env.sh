@@ -4,17 +4,35 @@
 # Остальные настройки сохраняются, повторы строк убираются.
 cd "$(dirname "$0")" || exit 1
 
+clean() { printf '%s' "$1" | tr -d '[:space:]'; }
+
 printf 'Вставьте токен бота и нажмите Enter: '
 read -r T
-printf 'Вставьте ключ Gemini (если нет, просто Enter): '
-read -r G
-T=$(printf '%s' "$T" | tr -d '[:space:]')
-G=$(printf '%s' "$G" | tr -d '[:space:]')
-
+T=$(clean "$T"); T=${T#BOT_TOKEN=}
+# токен мог вставиться двумя строками: пока после двоеточия меньше 35 знаков, дочитываем
+while :; do
+    case "$T" in [0-9]*:*) ;; *) break ;; esac
+    rest=${T#*:}
+    [ "${#rest}" -ge 35 ] && break
+    read -r more || break
+    more=$(clean "$more")
+    [ -n "$more" ] || break
+    T=$T$more
+done
+rest=${T#*:}
 case "$T" in
-    [0-9]*:?*) ;;
-    *) echo "Это не похоже на токен (цифры, двоеточие, буквы). Ничего не изменено."; exit 1 ;;
-esac
+    [0-9]*:*) [ "${#rest}" -ge 35 ] ;;
+    *) false ;;
+esac || { echo "Токен неполный или это не токен. Ничего не изменено, запустите ещё раз."; exit 1; }
+
+printf '\nВставьте ключ Gemini (начинается с AQ. или AIza; если нет, просто Enter): '
+read -r G
+G=$(clean "$G"); G=${G#GEMINI_API_KEY=}
+case "$G" in
+    "") ;;
+    AQ.*|AIza*) [ "${#G}" -ge 30 ] ;;
+    *) false ;;
+esac || { echo "Это не похоже на ключ Gemini. Ничего не изменено, запустите ещё раз."; exit 1; }
 
 umask 077
 touch .env
