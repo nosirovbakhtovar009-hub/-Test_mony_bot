@@ -52,6 +52,11 @@ try:
 except ImportError:
     ai = None             # без ai.py бот работает как раньше, просто без ИИ
 
+try:
+    import martin         # учебный мартингейл (только виртуальные деньги)
+except ImportError:
+    martin = None
+
 
 # ═════════════════════════ НАСТРОЙКИ ═════════════════════════
 
@@ -161,6 +166,7 @@ JOURNAL_FILE = os.path.join(BASE_DIR, "journal.json")
 SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
 TRADER_FILE = os.path.join(BASE_DIR, "trader.json")
 PAPER_FILE = os.path.join(BASE_DIR, "paper.json")
+MARTIN_FILE = os.path.join(BASE_DIR, "martin.json")
 PAPER_TRADES_FILE = os.path.join(BASE_DIR, "paper_trades.json")
 API = f"https://api.telegram.org/bot{BOT_TOKEN}/"
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) SignalBot/1.0"}
@@ -1203,6 +1209,7 @@ def help_text():
         "• /scan — найти самые сильные сигналы сейчас\n"
         "• /hour и /day — часовой и дневной анализ пары с временем\n"
         "• /ai BTCUSDT 5 — мнение ИИ о паре; нужен ключ Gemini (бесплатный) или OpenAI\n"
+        "• /martin — учебный мартингейл на виртуальные деньги\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
@@ -1264,6 +1271,7 @@ def main_menu():
         [btn(ANALYSIS[tf], f"an:{tf}") for tf in ("60", "1440")],
         [btn("📊 Все интервалы", "an:")],
         [btn("🧠 ИИ-разбор", "ai:")],
+        [btn("🎓 Учебный мартингейл (виртуально)", "mg:")],
         [btn("ℹ️ Помощь", "help")],
     ]}
 
@@ -3049,6 +3057,83 @@ def symbol_and_tf(chat_id, args, usage):
     return symbol, source, tf
 
 
+MARTIN = martin.Sim(MARTIN_FILE) if martin else None
+MARTIN_SYMBOLS = (("BTC", "BTCUSDT"), ("ETH", "ETHUSDT"), ("Золото", "XAUUSDT"))
+MARTIN_WARNING = "<i>Деньги виртуальные, на биржу ничего не отправляется.</i>"
+
+
+def martin_keyboard():
+    return {"inline_keyboard": [
+        [btn(f"▶️ {name}", f"mg:start:{sym}") for name, sym in MARTIN_SYMBOLS],
+        [btn(f"⏩ История {name}", f"mg:test:{sym}") for name, sym in MARTIN_SYMBOLS],
+        [btn("📊 Состояние", "mg:status"), btn("⏹ Стоп", "mg:stop")],
+        [btn("🏠 Меню", "menu:main")],
+    ]}
+
+
+def do_martin(chat_id, action="", raw=""):
+    if MARTIN is None:
+        send(chat_id, "Нет файла martin.py: обновите бота (git pull origin main).")
+        return
+    symbol, source = resolve_symbol(raw) if raw else (None, None)
+    if action in ("start", "test") and not source:
+        send(chat_id, "Напишите пару, например: <code>/martin test btc</code>", martin_keyboard())
+        return
+    try:
+        if action == "start":
+            cd = get_candles(symbol, source, "1")
+            MARTIN.start(chat_id, symbol, cd["t"][-1])
+            send(chat_id, f"▶️ <b>Учебный мартингейл: {symbol}</b>\nВиртуальный счёт {martin.BALANCE:.0f} $. Напишу, "
+                          f"когда серия дойдёт до 5 покупок или счёт сгорит.\n{MARTIN_WARNING}", martin_keyboard())
+        elif action == "test":
+            typing(chat_id)
+            state, price, n = martin.history(symbol, get_candles(symbol, source, "60"))
+            send(chat_id, f"⏩ <b>{symbol}: мартингейл на последних часовых свечах</b> ({n // 24} дн.)\n"
+                          f"{martin.report(state, price)}\n\n<i>Расчёт приблизительный. Хороший итог за этот отрезок "
+                          f"не значит, что так будет дальше.</i>\n{MARTIN_WARNING}", martin_keyboard())
+        elif action == "stop":
+            state = MARTIN.stop(chat_id)
+            send(chat_id, "⏹ Остановлено." if state else "Учебный счёт не запущен.", martin_keyboard())
+        else:
+            state = MARTIN.get(chat_id)
+            if not state:
+                send(chat_id, "🎓 <b>Учебный мартингейл</b>\nРобот покупает, а при падении докупает всё больше. "
+                              "«История» покажет результат сразу, «▶️» запустит на живой цене.\n" + MARTIN_WARNING,
+                     martin_keyboard())
+                return
+            sym, src = resolve_symbol(state["symbol"])
+            price = get_candles(sym, src, "1")["c"][-1]
+            send(chat_id, f"🎓 <b>{sym}</b>\n{martin.report(state, price)}\n{MARTIN_WARNING}", martin_keyboard())
+    except DataError as e:
+        send(chat_id, f"⚠️ {escape(str(e))}", martin_keyboard())
+
+
+def martin_check():
+    """Один проход: новые минутные свечи для всех запущенных учебных счетов."""
+    for chat, symbol in MARTIN.active():
+        try:
+            sym, src = resolve_symbol(symbol)
+            events = MARTIN.feed(chat, symbol, get_candles(sym, src, "1"))
+            for e in events:
+                if e[0] == "buy":
+                    text = f"⚠️ {symbol}: цена падает, уже {e[1]}-я покупка по {fmt_price(e[2])}."
+                elif e[0] == "win":
+                    text = f"✅ {symbol}: серия из {e[1]} покупок закрыта, {e[2]:+.2f} $."
+                else:
+                    text = f"💥 <b>{symbol}: виртуальный счёт сгорел</b> на цене {fmt_price(e[1])}."
+                send(chat, f"🎓 {text}\n{MARTIN_WARNING}")
+        except DataError as e:
+            log.warning("Учебный мартингейл %s: %s", symbol, e)
+        except Exception:
+            log.exception("Ошибка учебного мартингейла %s", symbol)
+
+
+def martin_loop():
+    while True:
+        time.sleep(60)
+        martin_check()
+
+
 def handle_text(chat_id, text):
     parts = text.split()
     if not parts:
@@ -3067,6 +3152,9 @@ def handle_text(chat_id, text):
     elif cmd in ("/tf", "/timeframe"):
         tfs = [TF_ALIASES.get(a.lower()) for a in args]
         do_timeframe(chat_id, tfs if tfs and None not in tfs else None)
+    elif cmd == "/martin":
+        action = args[0].lower() if args else ""
+        do_martin(chat_id, action, "".join(args[1:]))
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/expiry":
@@ -3134,6 +3222,9 @@ def handle_callback(chat_id, data):
         send(chat_id, f"💱 <b>Форекс · Pocket Option</b>\nВыберите пару:{note}", pairs_keyboard(FOREX_PAIRS))
     elif kind == "menu":
         send(chat_id, help_text(), main_menu())
+    elif kind == "mg":
+        action, _, raw = rest.partition(":")
+        do_martin(chat_id, action, raw)
     elif kind == "tf":
         do_timeframe(chat_id, set(AUTO_TFS) ^ {rest} if rest in SIGNAL_TFS else None)
     elif kind == "mode":
@@ -3275,6 +3366,7 @@ def main():
         {"command": "journal", "description": "Журнал: реальные результаты сигналов"},
         {"command": "stats", "description": "Результаты по парам и часам"},
         {"command": "ai", "description": "ИИ-разбор пары"},
+        {"command": "martin", "description": "Учебный мартингейл (виртуально)"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()
@@ -3282,6 +3374,8 @@ def main():
         threading.Thread(target=journal_loop, daemon=True).start()
         if REMIND_SEC > 0:
             threading.Thread(target=reminder_loop, daemon=True).start()
+    if MARTIN is not None:
+        threading.Thread(target=martin_loop, daemon=True).start()
     start_trading()
     log.info("Бот @%s запущен. Откройте его в Telegram и нажмите /start. Остановить: Ctrl+C", username)
 
