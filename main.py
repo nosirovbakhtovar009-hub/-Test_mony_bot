@@ -57,6 +57,11 @@ try:
 except ImportError:
     martin = None
 
+try:
+    import mtf            # картинка «все таймфреймы сразу»
+except ImportError:
+    mtf = None
+
 
 # ═════════════════════════ НАСТРОЙКИ ═════════════════════════
 
@@ -1211,6 +1216,7 @@ def help_text():
         "• /ai BTCUSDT 5 — мнение ИИ о паре; нужен ключ Gemini (бесплатный) или OpenAI\n"
         "• /martin — учебный мартингейл на виртуальные деньги\n"
         "• /setups 1h 100 — сетапы: вход, стоп, тейки и объём под ваш депозит\n"
+        "• /mtf BTCUSDT — все таймфреймы одной картинкой\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
@@ -1270,7 +1276,7 @@ def main_menu():
         [btn("🎚 Режим сигналов", "mode"), btn("⏱ Экспирация", "expiry")],
         [btn("⏲ Режим таймфрейма", "tf:")],
         [btn(ANALYSIS[tf], f"an:{tf}") for tf in ("60", "1440")],
-        [btn("📊 Все интервалы", "an:")],
+        [btn("📊 Все интервалы", "an:"), btn("🧭 Все сразу (картинка)", "mtf:")],
         [btn("📍 Сетапы позиций", "stp:"), btn("🧠 ИИ-разбор", "ai:")],
         [btn("🎓 Учебный мартингейл (виртуально)", "mg:")],
         [btn("ℹ️ Помощь", "help")],
@@ -3020,6 +3026,59 @@ def do_setups(chat_id, tf=SETUP_TF, deposit=SETUP_DEPOSIT):
     send(chat_id, head + body + note, setups_keyboard(deposit))
 
 
+def mtf_keyboard(symbol=None):
+    pairs = CRYPTO_PAIRS + FOREX_PAIRS
+    rows = [[btn("🔄 Обновить", f"mtf:{symbol}"), btn("Другая пара", "mtf:")]] if symbol else [
+        [btn(p, f"mtf:{p}") for p in pairs[i:i + 3]] for i in range(0, len(pairs), 3)]
+    return {"inline_keyboard": rows + [[btn("🏠 Меню", "menu:main")]]}
+
+
+def mtf_summary(symbol, results):
+    """Короткая подпись к картинке: куда смотрит большинство таймфреймов."""
+    got = [r for r in results.values() if r]
+    up = sum(r["ev"]["score"] > 0 for r in got)
+    down = sum(r["ev"]["score"] < 0 for r in got)
+    signals = [f"{TF_LABEL[tf]} {'покупка' if r['dir'] == 'BUY' else 'продажа'}"
+               for tf, r in results.items() if r and r["dir"] != "WAIT"]
+    if up >= len(got) - 1 and up > down:
+        view = "почти все смотрят <b>вверх</b>"
+    elif down >= len(got) - 1 and down > up:
+        view = "почти все смотрят <b>вниз</b>"
+    else:
+        view = "таймфреймы <b>расходятся</b>, лучше не спешить"
+    return (f"🧭 <b>{symbol}: все таймфреймы</b>\nВверх: {up}, вниз: {down} из {len(got)}: {view}.\n"
+            f"Сигналы после фильтров: {', '.join(signals) or 'нет'}.\n<i>Это не гарантия прибыли.</i>")
+
+
+def do_mtf(chat_id, symbol, source):
+    if mtf is None or chart is None:
+        send(chat_id, "Нет файла mtf.py или chart.py: обновите бота (git pull origin main).")
+        return
+    typing(chat_id)
+    results, error = {}, ""
+    for tf in mtf.TFS:
+        try:
+            res = analyze(symbol, source, tf)
+            if res["stale"]:
+                send(chat_id, "⏸ Рынок форекс сейчас закрыт, анализировать нечего.", mtf_keyboard())
+                return
+            results[tf] = res
+        except DataError as e:
+            results[tf], error = None, str(e)
+        except Exception:
+            log.exception("Ошибка анализа %s %s", symbol, tf)
+            results[tf], error = None, "внутренняя ошибка анализа"
+    if not any(results.values()):
+        send(chat_id, f"⚠️ {escape(error)}", mtf_keyboard())
+        return
+    try:
+        png = mtf.render(symbol, results)
+    except Exception:
+        log.exception("Не удалось нарисовать таймфреймы %s", symbol)
+        png = None
+    send_with_chart(chat_id, mtf_summary(symbol, results), png, mtf_keyboard(symbol))
+
+
 def do_auto(chat_id):
     if toggle_sub(chat_id):
         send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nПроверяю {len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на "
@@ -3206,6 +3265,12 @@ def handle_text(chat_id, text):
             send(chat_id, "Пример: <code>/setups 1h 100</code> (таймфрейм и депозит в $).")
         else:
             do_setups(chat_id, tf, deposit)
+    elif cmd == "/mtf":
+        symbol, source = resolve_symbol("".join(args)) if args else (None, None)
+        if source:
+            do_mtf(chat_id, symbol, source)
+        else:
+            send(chat_id, "🧭 <b>Все таймфреймы</b>: выберите пару.", mtf_keyboard())
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/expiry":
@@ -3283,6 +3348,12 @@ def handle_callback(chat_id, data):
         except ValueError:
             deposit = SETUP_DEPOSIT
         do_setups(chat_id, tf if tf in TF_LABEL else SETUP_TF, deposit)
+    elif kind == "mtf":
+        symbol, source = resolve_symbol(rest) if rest else (None, None)
+        if source:
+            do_mtf(chat_id, symbol, source)
+        else:
+            send(chat_id, "🧭 <b>Все таймфреймы</b>: выберите пару.", mtf_keyboard())
     elif kind == "tf":
         do_timeframe(chat_id, set(AUTO_TFS) ^ {rest} if rest in SIGNAL_TFS else None)
     elif kind == "mode":
@@ -3426,6 +3497,7 @@ def main():
         {"command": "ai", "description": "ИИ-разбор пары"},
         {"command": "martin", "description": "Учебный мартингейл (виртуально)"},
         {"command": "setups", "description": "Сетапы: вход, стоп, тейки, объём"},
+        {"command": "mtf", "description": "Все таймфреймы одной картинкой"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()
