@@ -1210,6 +1210,7 @@ def help_text():
         "• /hour и /day — часовой и дневной анализ пары с временем\n"
         "• /ai BTCUSDT 5 — мнение ИИ о паре; нужен ключ Gemini (бесплатный) или OpenAI\n"
         "• /martin — учебный мартингейл на виртуальные деньги\n"
+        "• /setups 1h 100 — сетапы: вход, стоп, тейки и объём под ваш депозит\n"
         "• /backtest EURUSD 1 — как эти правила сработали бы на истории\n"
         "• /auto — присылать сильные сигналы автоматически\n"
         "• /mode — чистый, максимум 6/6, только сильные сигналы или обычный режим\n"
@@ -1270,7 +1271,7 @@ def main_menu():
         [btn("⏲ Режим таймфрейма", "tf:")],
         [btn(ANALYSIS[tf], f"an:{tf}") for tf in ("60", "1440")],
         [btn("📊 Все интервалы", "an:")],
-        [btn("🧠 ИИ-разбор", "ai:")],
+        [btn("📍 Сетапы позиций", "stp:"), btn("🧠 ИИ-разбор", "ai:")],
         [btn("🎓 Учебный мартингейл (виртуально)", "mg:")],
         [btn("ℹ️ Помощь", "help")],
     ]}
@@ -2979,6 +2980,46 @@ def do_scan(chat_id, tf):
     send(chat_id, text, scan_keyboard(strong, tf))
 
 
+SETUP_TF, SETUP_DEPOSIT, SETUP_RISK = "60", 100.0, 0.01
+
+
+def setup_text(res, deposit):
+    """Один сетап: вход, стоп, тейки и объём, при котором на стопе теряется SETUP_RISK депозита."""
+    levels, price = trade_levels(res), res["cd"]["last"]
+    stop = abs(price - levels["sl"]) / price
+    if stop <= 0:
+        return None
+    size = min(deposit * SETUP_RISK / stop, deposit)       # без плеча: не больше самого депозита
+    side = "ПОКУПКА" if res["dir"] == "BUY" else "ПРОДАЖА"
+    return (f"{DIR_ICON[res['dir']]} <b>{res['symbol']} — {side}</b> ({abs(res['ev']['score'])}/6)\n"
+            f"Вход: {fmt_price(price)}\nСтоп: {fmt_price(levels['sl'])} (−{stop:.2%})\n"
+            f"Тейк 1: {fmt_price(levels['tp1'])} · Тейк 2: {fmt_price(levels['tp2'])}\n"
+            f"Объём: {size:.0f} $ (на стопе ≈ −{size * stop:.2f} $ без комиссии)")
+
+
+def setups_keyboard(deposit):
+    return {"inline_keyboard": [
+        [btn(TF_LABEL[tf], f"stp:{tf}:{deposit:g}") for tf in ("5", "15", "60", "240") if tf in SIGNAL_TFS or tf == "240"],
+        [btn("🏠 Меню", "menu:main")],
+    ]}
+
+
+def do_setups(chat_id, tf=SETUP_TF, deposit=SETUP_DEPOSIT):
+    typing(chat_id)
+    results = scan(tf, [(p, "bybit") for p in CRYPTO_PAIRS])
+    found = [t for r in results if "error" not in r and r["dir"] != "WAIT" for t in [setup_text(r, deposit)] if t]
+    errors = [r for r in results if "error" in r]
+    head = f"📍 <b>Сетапы · {TF_LABEL.get(tf, tf)}</b> · депозит {deposit:g} $, риск {SETUP_RISK:.0%}\n\n"
+    if found:
+        body = "\n\n".join(found)
+    elif len(errors) == len(results):
+        body = f"⚠️ Не удалось получить данные: {escape(errors[0]['error'])}"
+    else:
+        body = "Сейчас подходящих сетапов нет. Не входить — тоже решение."
+    note = "\n\n<i>Это не гарантия прибыли. Свой депозит: /setups 1h 250</i>"
+    send(chat_id, head + body + note, setups_keyboard(deposit))
+
+
 def do_auto(chat_id):
     if toggle_sub(chat_id):
         send(chat_id, f"🔔 <b>Авто-сигналы включены.</b>\nПроверяю {len(CRYPTO_PAIRS) + len(FOREX_PAIRS)} пар на "
@@ -3155,6 +3196,16 @@ def handle_text(chat_id, text):
     elif cmd == "/martin":
         action = args[0].lower() if args else ""
         do_martin(chat_id, action, "".join(args[1:]))
+    elif cmd == "/setups":
+        tf = TF_ALIASES.get(args[0].lower()) if args else SETUP_TF
+        try:
+            deposit = float(args[1].replace(",", ".")) if len(args) > 1 else SETUP_DEPOSIT
+        except ValueError:
+            deposit = 0
+        if not tf or not 0 < deposit < 1e9:
+            send(chat_id, "Пример: <code>/setups 1h 100</code> (таймфрейм и депозит в $).")
+        else:
+            do_setups(chat_id, tf, deposit)
     elif cmd == "/mode":
         do_mode(chat_id, MODE_ALIASES.get(args[0].lower()) if args else None)
     elif cmd == "/expiry":
@@ -3225,6 +3276,13 @@ def handle_callback(chat_id, data):
     elif kind == "mg":
         action, _, raw = rest.partition(":")
         do_martin(chat_id, action, raw)
+    elif kind == "stp":
+        tf, _, dep = rest.partition(":")
+        try:
+            deposit = float(dep) if dep else SETUP_DEPOSIT
+        except ValueError:
+            deposit = SETUP_DEPOSIT
+        do_setups(chat_id, tf if tf in TF_LABEL else SETUP_TF, deposit)
     elif kind == "tf":
         do_timeframe(chat_id, set(AUTO_TFS) ^ {rest} if rest in SIGNAL_TFS else None)
     elif kind == "mode":
@@ -3367,6 +3425,7 @@ def main():
         {"command": "stats", "description": "Результаты по парам и часам"},
         {"command": "ai", "description": "ИИ-разбор пары"},
         {"command": "martin", "description": "Учебный мартингейл (виртуально)"},
+        {"command": "setups", "description": "Сетапы: вход, стоп, тейки, объём"},
         {"command": "pairs", "description": "Список пар"},
     ])
     threading.Thread(target=auto_loop, daemon=True).start()

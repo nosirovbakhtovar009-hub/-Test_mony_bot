@@ -1,0 +1,78 @@
+//@version=6
+strategy("Сетапы бота", overlay=true, initial_capital=1000, commission_type=strategy.commission.percent, commission_value=0.055, slippage=2, max_labels_count=500)
+
+minScore = input.int(5, "Сколько индикаторов из 6 должны совпасть", minval=4, maxval=6)
+minAdx   = input.float(25, "Минимальный ADX")
+useHtf   = input.bool(true, "Только по тренду старшего таймфрейма")
+riskPct  = input.float(1.0, "Риск на сделку, % счёта", minval=0.1, maxval=5)
+
+// ── Индикаторы
+e9 = ta.ema(close, 9)
+e21 = ta.ema(close, 21)
+e50 = ta.ema(close, 50)
+[macdLine, sigLine, hist] = ta.macd(close, 12, 26, 9)
+rsiV = ta.rsi(close, 14)
+k = ta.stoch(close, high, low, 14)
+d = ta.sma(k, 3)
+[bbMid, bbUp, bbLo] = ta.bb(close, 20, 2.0)
+[pdi, mdi, adxV] = ta.dmi(14, 14)
+atrV = ta.atr(14)
+
+// ── Шесть голосов
+v1 = close > e50 ? 1 : -1
+v2 = e9 > e21 ? 1 : -1
+v3 = hist > 0 and hist >= hist[1] ? 1 : hist < 0 and hist <= hist[1] ? -1 : 0
+v4 = rsiV >= 75 ? -1 : rsiV <= 25 ? 1 : rsiV > 55 ? 1 : rsiV < 45 ? -1 : 0
+v5 = k > d and k < 80 ? 1 : k < d and k > 20 ? -1 : 0
+v6 = close < bbLo ? 1 : close > bbUp ? -1 : 0
+score = v1 + v2 + v3 + v4 + v5 + v6
+
+// ── Старший таймфрейм (только закрытые свечи, без перерисовки)
+htf = switch timeframe.period
+    "1" => "15"
+    "5" => "60"
+    "15" => "60"
+    "30" => "120"
+    "60" => "240"
+    "240" => "D"
+    "D" => "W"
+    => "M"
+htfTrend() =>
+    a = ta.ema(close, 9)
+    b = ta.ema(close, 21)
+    a > b and close > b ? 1 : a < b and close < b ? -1 : 0
+trendH = request.security(syminfo.tickerid, htf, htfTrend()[1], lookahead=barmerge.lookahead_on)
+
+// ── Сетап
+okAdx = adxV >= minAdx
+longSetup  = barstate.isconfirmed and score >= minScore and okAdx and (not useHtf or trendH == 1)
+shortSetup = barstate.isconfirmed and score <= -minScore and okAdx and (not useHtf or trendH == -1)
+
+var float entry = na
+var float sl = na
+var float tp1 = na
+var float tp2 = na
+
+if strategy.position_size == 0 and (longSetup or shortSetup)
+    side = longSetup ? 1 : -1
+    entry := close
+    sl := close - side * 1.5 * atrV
+    tp1 := close + side * 1.5 * atrV
+    tp2 := close + side * 3.0 * atrV
+    // объём: при стопе теряется riskPct % счёта, но не больше самого счёта (без плеча)
+    qty = math.min(strategy.equity * riskPct / 100 / (1.5 * atrV), strategy.equity / close) / syminfo.pointvalue
+    strategy.entry(side == 1 ? "Покупка" : "Продажа", side == 1 ? strategy.long : strategy.short, qty=qty)
+    txt = (side == 1 ? "ПОКУПКА" : "ПРОДАЖА") + "\nВход " + str.tostring(entry, format.mintick) + "\nСтоп " + str.tostring(sl, format.mintick) + "\nТейк 1 " + str.tostring(tp1, format.mintick) + "\nТейк 2 " + str.tostring(tp2, format.mintick)
+    label.new(bar_index, side == 1 ? low : high, txt, style=side == 1 ? label.style_label_up : label.style_label_down, color=side == 1 ? color.green : color.red, textcolor=color.white, size=size.small)
+    alert(syminfo.ticker + " " + txt, alert.freq_once_per_bar_close)
+
+if strategy.position_size != 0 or longSetup or shortSetup
+    strategy.exit("T1", qty_percent=50, stop=sl, limit=tp1)
+    strategy.exit("T2", stop=sl, limit=tp2)
+
+show = strategy.position_size != 0
+plot(show ? entry : na, "Вход", color.blue, 2, plot.style_linebr)
+plot(show ? sl : na, "Стоп", color.red, 2, plot.style_linebr)
+plot(show ? tp1 : na, "Тейк 1", color.green, 1, plot.style_linebr)
+plot(show ? tp2 : na, "Тейк 2", color.green, 2, plot.style_linebr)
+plot(e50, "EMA50", color.orange)
